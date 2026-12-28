@@ -566,10 +566,16 @@ pub async fn garantir_membro_admin(dono: &TgClient, info: &ChannelInfo, worker: 
 /// Makes an extra account leave the channel (used when removing it from the pool).
 pub async fn sair_do_canal(tg: &TgClient, channel_id: i64, channel_hash: i64) -> Result<(), String> {
     let ic = tl::enums::InputChannel::Channel(tl::types::InputChannel { channel_id, access_hash: channel_hash });
-    // Step down as admin first, in case Telegram does not let an admin leave directly.
+    // Step down as admin first, in case Telegram does not let an admin leave directly. Use the
+    // account's own id and access hash (UserSelf is not accepted by EditAdmin everywhere).
+    let me = tg.client.get_me().await.ok();
+    let user_id = match me.as_ref().map(|u| &u.raw) {
+        Some(tl::enums::User::User(u)) if u.access_hash.unwrap_or(0) != 0 => tl::enums::InputUser::User(tl::types::InputUser { user_id: u.id, access_hash: u.access_hash.unwrap_or(0) }),
+        _ => tl::enums::InputUser::UserSelf,
+    };
     let _ = tg.client.invoke(&tl::functions::channels::EditAdmin {
         channel: ic.clone(),
-        user_id: tl::enums::InputUser::UserSelf,
+        user_id,
         admin_rights: tl::enums::ChatAdminRights::Rights(direitos_postagem(false)),
         rank: None,
     }).await;
