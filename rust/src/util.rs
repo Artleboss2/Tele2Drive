@@ -225,14 +225,23 @@ pub fn cmp_ver(a: &str, b: &str) -> i32 {
     }
 }
 
+/// Creates a child process command that never opens a console window on Windows.
+pub fn comando(programa: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut cmd = std::process::Command::new(programa);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    cmd
+}
+
 /// Opens a file, folder or URL with the default Windows program.
 pub fn abrir(alvo: String) -> Result<(), String> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        std::process::Command::new("cmd")
+        comando("cmd")
             .args(["/C", "start", "", &alvo])
-            .creation_flags(0x08000000)
             .spawn()
             .map(|_| ())
             .map_err(|e| e.to_string())
