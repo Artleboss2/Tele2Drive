@@ -8,6 +8,10 @@ description = "Tele2Drive - use Telegram as an unlimited drive (Rust edition, sa
 name = "tele2drive"
 path = "src/main.rs"
 
+[features]
+# public = build without an embedded app key (the user enters their own api_id / api_hash)
+public = []
+
 [dependencies]
 wry = "0.58"
 tao = "0.38"
