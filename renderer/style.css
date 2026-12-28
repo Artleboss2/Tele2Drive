@@ -151,6 +151,8 @@ details summary { cursor: pointer; color: var(--azul); font-size: 13px; margin-b
 #poolBoxCod b { color: var(--texto); font-weight: 600; }
 #poolContas { max-height: 260px; }
 #poolContas .conv { cursor: default; }
+#poolBotsQtd { max-width: 120px; }
+#poolBotsEstado { margin-top: 8px; }
 #poolContas button { padding: 5px 12px; font-size: 12px; }
 .pool-ok { color: var(--verde) !important; }
 .pool-erro { color: var(--rosa) !important; white-space: normal !important; }
