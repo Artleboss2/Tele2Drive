@@ -73,8 +73,8 @@ your PC", click **More info › Run anyway** (the program has no paid code-signi
   stay safe. Choose the pace in **Options** (Cautious, Balanced or Fast).
 - **Multiple accounts (optional, safer speed-up):** connect up to 20 Telegram accounts (the main
   account counts as one). Tele2Drive adds every extra account to your private channel and shares
-  the uploads between them: each account sends one part at a time, in turns, with the Balanced
-  pace. Every account stays slow and safe while large copies finish faster. Large files are sent
+  the uploads between them: uploads take turns between the accounts and every account keeps the
+  Balanced pace. Every account stays slow and safe while large copies finish faster. Large files are sent
   as part messages by different accounts; a temporary copy is kept in the cache folder while they
   send and deleted when the upload finishes. Rust edition only, in **Options → Multiple accounts**.
 - **Sync schedule:** every 5 minutes up to once a day, or daily at a time you choose.
@@ -262,8 +262,8 @@ connect up to 20 Telegram accounts in total (the main account counts as one). Ev
 signs in with its own session file in `Tele2Drive-dados\accounts\` and is added to the private
 channel as an admin that can only post. Uploads rotate between the accounts, and files larger than
 8 MB are split into part messages sent at the same time by different accounts. Each account keeps
-its own Balanced pace (60–160 ms between parts, 4–9 s between files) and sends one message at a
-time, so no account goes faster than the safe pace while the copy as a whole is faster. During a
+its own Balanced pace (60–160 ms between parts, 4–9 s between files), so no account goes faster
+than the safe pace while the copy as a whole is faster. During a
 pool upload a temporary copy of the file is kept in the cache folder (`Tele2Drive-dados\temp\` by
 default) and deleted when the upload ends; if that folder does not have enough free space, one
 account streams the file normally. If a pool account fails, the file is sent again with the main
