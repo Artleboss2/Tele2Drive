@@ -48,6 +48,9 @@ pub struct Engine {
     pub sync_prog: Mutex<Option<Value>>,
     pub backup_busy: AtomicBool,
     pub backup_pendente: Mutex<i64>,
+    pub backup_retry_em: Mutex<i64>,
+    pub backup_falhas: Mutex<u32>,
+    pub backup_bloqueado: AtomicBool,
     pub fila_rclone: Mutex<Vec<Value>>,
     pub timers_gen: AtomicU64,
     pub ultima_busca: Mutex<i64>,
@@ -78,6 +81,84 @@ fn humanizar_info(enabled: bool, level: &str) -> Value {
     json!({ "enabled": enabled, "level": crate::pacing::norm_level(level), "label": lvl, "parallel": if enabled { p.parallel } else { crate::pacing::OFF_PARALLEL } })
 }
 
+const INDEX_KEEP_SNAPSHOTS: usize = 5;
+const BACKUP_RETRY_BASE_MS: i64 = 30_000;
+const BACKUP_RETRY_MAX_MS: i64 = 30 * 60 * 1000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EstadoIndiceLocal { Valido, Vazio, Ausente, Corrompido }
+
+fn index_store_vazio(ix: &IndexStore) -> bool {
+    let st = ix.stats();
+    st.files == 0 && st.dirs == 0 && ix.rev == 0 && ix.meta.is_empty()
+}
+
+fn classificar_indice_local(carregou: bool, existia: bool, vazio: bool) -> EstadoIndiceLocal {
+    if carregou { if vazio { EstadoIndiceLocal::Vazio } else { EstadoIndiceLocal::Valido } }
+    else if existia { EstadoIndiceLocal::Corrompido }
+    else { EstadoIndiceLocal::Ausente }
+}
+
+/// A valid local index may use the known-message shortcut. Missing, empty (parseable) or corrupt
+/// local indexes must fetch without the shortcut so the last valid remote snapshot is restored.
+fn conhecido_para_restauracao(estado: EstadoIndiceLocal, conhecido: Option<i64>) -> Option<i64> {
+    if estado == EstadoIndiceLocal::Valido { conhecido } else { None }
+}
+
+/// A partial local index can be valid JSON yet have lost nodes. If the last verified base copy
+/// still has a path that is absent locally and has no local tombstone, the local copy is suspect
+/// and must not be trusted as the shortcut base for backup.
+fn index_local_parece_parcial(ix: &IndexStore, base: Option<&Value>) -> bool {
+    let Some(nodes) = base.and_then(|b| b.get("nodes")).and_then(|n| n.as_array()) else { return false };
+    let tombstones = ix.meta.get("tombstones").and_then(|t| t.as_object());
+    for node in nodes {
+        let Some(path) = node.get("path").and_then(|p| p.as_str()) else { continue };
+        if path == "/" { continue; }
+        let k = crate::util::key_of(path);
+        if ix.nodes.contains_key(&k) { continue; }
+        let apagado = tombstones.and_then(|t| t.get(&k)).is_some();
+        if !apagado { return true; }
+    }
+    false
+}
+
+fn historico_snapshots(cfg: &Config) -> Vec<i64> {
+    cfg.map.get("indexSnapshots").and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_i64()).filter(|id| *id > 0).collect())
+        .unwrap_or_default()
+}
+
+fn adicionar_snapshot_historico(cfg: &mut Config, id: i64) {
+    if id <= 0 { return; }
+    let mut ids = historico_snapshots(cfg);
+    if !ids.contains(&id) { ids.push(id); }
+    ids.sort_unstable();
+    cfg.set("indexSnapshots", json!(ids));
+}
+
+/// Keeps the newest `manter` verified snapshot ids and lists the older ids that may be pruned.
+/// The snapshot just uploaded is never returned for deletion.
+fn calcular_retencao_snapshots(historico: &[i64], novo: i64, manter: usize) -> (Vec<i64>, Vec<i64>) {
+    let mut todos: Vec<i64> = historico.iter().copied().chain(std::iter::once(novo)).filter(|id| *id > 0).collect();
+    todos.sort_unstable();
+    todos.dedup();
+    let corte = todos.len().saturating_sub(manter.max(1));
+    let mut manter_ids = todos[corte..].to_vec();
+    if novo > 0 && !manter_ids.contains(&novo) { manter_ids.push(novo); manter_ids.sort_unstable(); manter_ids.dedup(); }
+    let remover: Vec<i64> = todos.into_iter().filter(|id| *id != novo && !manter_ids.contains(id)).collect();
+    (manter_ids, remover)
+}
+
+fn backup_retry_delay(falhas: u32) -> i64 {
+    let shift = falhas.saturating_sub(1).min(10);
+    BACKUP_RETRY_BASE_MS.saturating_mul(1i64 << shift).min(BACKUP_RETRY_MAX_MS)
+}
+
+/// The remote check must succeed before any upload; an error must never be ignored.
+fn backup_pode_enviar(resultado_busca: Result<bool, String>) -> Result<bool, String> {
+    resultado_busca.map_err(|e| format!("Could not verify the remote index before backup: {}", e))
+}
+
 impl Engine {
     pub fn new(data_dir: PathBuf, rclone_path: PathBuf, winfsp_msi: PathBuf, config: Config, emit_cb: Box<dyn Fn() + Send + Sync>, erro_cb: Box<dyn Fn(&str) + Send + Sync>, rt: tokio::runtime::Handle) -> Arc<Engine> {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
@@ -93,6 +174,8 @@ impl Engine {
                 while q.len() > 200 { q.pop_front(); }
             })
         };
+        let indice_sujo_inicial = config.bool_or("indiceSujo", false);
+        let backup_pendente_inicial = if indice_sujo_inicial { now_ms() } else { 0 };
         let hum_on = config.bool_or("humanizar", true);
         let hum_level = config.str("humanizarRitmo").unwrap_or_else(|| "balanced".into());
         let pacer = Pacer::new(hum_on, &hum_level, mklog(log_lines.clone()));
@@ -112,7 +195,8 @@ impl Engine {
             mounter, server: Mutex::new(None), token: Mutex::new(String::new()), pacer, gate,
             previas: Mutex::new(None), log_lines, letters: Mutex::new(Vec::new()), cifra_key: Mutex::new(None),
             sync_rodando: AtomicBool::new(false), sync_prog: Mutex::new(None), backup_busy: AtomicBool::new(false),
-            backup_pendente: Mutex::new(0), fila_rclone: Mutex::new(Vec::new()), timers_gen: AtomicU64::new(0), ultima_busca: Mutex::new(0), ultima_auto: Mutex::new(0),
+            backup_pendente: Mutex::new(backup_pendente_inicial), backup_retry_em: Mutex::new(0), backup_falhas: Mutex::new(0), backup_bloqueado: AtomicBool::new(false),
+            fila_rclone: Mutex::new(Vec::new()), timers_gen: AtomicU64::new(0), ultima_busca: Mutex::new(0), ultima_auto: Mutex::new(0),
             index_tx: tx, emit_cb, erro_cb, on_logged_in: Mutex::new(Box::new(|| {})), rt, login_lock: tokio::sync::Mutex::new(()),
             pool_workers: Mutex::new(Vec::new()), pool_errors: Mutex::new(HashMap::new()), pool_next: AtomicUsize::new(0),
             pool_login: tokio::sync::Mutex::new(None), pool_login_ui: Mutex::new(Value::Null),
@@ -610,8 +694,7 @@ impl Engine {
                 Ok(None) => {
                     self.log("Telegram ended this session (removed under Devices?). Sign in again.");
                     self.cfg_set(|c| { c.set("session", ""); c.remove("session_marker"); });
-                    let _ = std::fs::remove_file(self.data_dir.join("session.json"));
-                    let _ = std::fs::remove_file(self.data_dir.join("session.json.bak"));
+                    telegram::apagar_sessao(&self.data_dir.join("session.json"));
                     self.set_status("desconectado");
                     return;
                 }
@@ -638,13 +721,36 @@ impl Engine {
     // ---------- index ----------
     fn arq_base(&self) -> PathBuf { self.data_dir.join("indice-base.json") }
     fn ler_base(&self) -> Option<Value> { std::fs::read_to_string(self.arq_base()).ok().and_then(|t| serde_json::from_str(&t).ok()) }
-    fn gravar_base(&self, v: &Value) { let _ = std::fs::write(self.arq_base(), serde_json::to_string(v).unwrap_or_default()); }
+    fn gravar_base(&self, v: &Value) -> Result<(), String> {
+        use std::io::Write;
+        let txt = serde_json::to_string(v).map_err(|e| e.to_string())?;
+        let tmp = self.data_dir.join(format!("indice-base.json.tmp-{}", rand_hex(4)));
+        let escrito: Result<(), String> = (|| {
+            let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+            f.write_all(txt.as_bytes()).map_err(|e| e.to_string())?;
+            f.sync_all().map_err(|e| e.to_string())
+        })();
+        if let Err(e) = escrito {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("could not write index base: {}", e));
+        }
+        if let Err(e) = std::fs::rename(&tmp, self.arq_base()) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("could not replace index base: {}", e));
+        }
+        Ok(())
+    }
+
+    fn preservar_indice_corrompido(&self) -> Option<PathBuf> {
+        let file = self.data_dir.join("indice.json");
+        if !file.exists() { return None; }
+        let dest = self.data_dir.join(format!("indice.json.corrupt-{}-{}", now_ms(), rand_hex(3)));
+        std::fs::copy(&file, &dest).ok().map(|_| dest)
+    }
 
     fn restaurar_indice_da_base(&self) -> bool {
         let Some(base) = self.ler_base() else { return false };
         if base.get("nodes").and_then(|n| n.as_array()).map(|a| a.is_empty()).unwrap_or(true) { return false; }
-        let file = self.data_dir.join("indice.json");
-        if file.exists() { let _ = std::fs::copy(&file, self.data_dir.join(format!("indice.json.corrupt-{}", now_ms()))); }
         {
             let mut ix = self.index.lock().unwrap();
             ix.from_json(&base);
@@ -654,46 +760,161 @@ impl Engine {
         true
     }
 
-    async fn load_index(self: &Arc<Self>, fresh: bool) {
-        let mut has_local = self.index.lock().unwrap().load();
-        if !has_local && !fresh { has_local = self.restaurar_indice_da_base(); }
-        if has_local && !fresh {
-            let vazio = { let ix = self.index.lock().unwrap(); let st = ix.stats(); st.files == 0 && st.dirs == 0 && ix.rev == 0 && ix.meta.is_empty() };
-            if vazio && self.restaurar_indice_da_base() { has_local = true; }
+    fn indice_tem_conteudo(&self) -> bool {
+        let ix = self.index.lock().unwrap();
+        let st = ix.stats();
+        st.files > 0 || st.dirs > 0 || ix.rev > 0 || !ix.meta.is_empty()
+    }
+
+    fn indice_sujo(&self) -> bool {
+        self.cfg(|c| c.bool_or("indiceSujo", false)) || *self.backup_pendente.lock().unwrap() > 0
+    }
+
+    fn limpar_estado_backup(&self) {
+        *self.backup_pendente.lock().unwrap() = 0;
+        *self.backup_retry_em.lock().unwrap() = 0;
+        *self.backup_falhas.lock().unwrap() = 0;
+    }
+
+    /// Records a snapshot only after its upload was read back and verified. The base copy must be
+    /// written first; returns old snapshot ids that the caller may prune after this commit.
+    fn registrar_backup_confirmado(&self, id: i64, base: &Value) -> Result<Vec<i64>, String> {
+        self.gravar_base(base)?;
+        let mut hist = self.cfg(|c| historico_snapshots(c));
+        if let Some(old) = self.cfg(|c| c.i64("lastBackupMsgId")) { hist.push(old); }
+        let (manter, remover) = calcular_retencao_snapshots(&hist, id, INDEX_KEEP_SNAPSHOTS);
+        self.cfg_set(|c| {
+            c.set("lastBackupMsgId", id);
+            c.set("indexSnapshots", json!(manter));
+            c.set("indiceSujo", false);
+        });
+        self.limpar_estado_backup();
+        Ok(remover)
+    }
+
+    fn marcar_backup_falhou(&self, motivo: &str) {
+        let agora = now_ms();
+        let falhas = { let mut f = self.backup_falhas.lock().unwrap(); *f = f.saturating_add(1); *f };
+        let atraso = backup_retry_delay(falhas);
+        *self.backup_pendente.lock().unwrap() = agora;
+        *self.backup_retry_em.lock().unwrap() = agora.saturating_add(atraso);
+        // Persist the dirty flag so a restart retries instead of forgetting the unbacked index.
+        self.cfg_set(|c| c.set("indiceSujo", true));
+        self.log(&format!("Index backup failed (retry in {}s): {}", atraso / 1000, motivo));
+    }
+
+    async fn garantir_indice_seguro_para_sair(self: &Arc<Self>) -> Result<(), String> {
+        if !self.indice_sujo() || !self.indice_tem_conteudo() { return Ok(()); }
+        if self.backup_bloqueado.load(Ordering::SeqCst) {
+            return Err("The local index is not safely backed up. It was kept on this computer; restore or repair the index before signing out.".into());
         }
-        if fresh { if !has_local { self.index.lock().unwrap().save_now(); } return; }
+        if self.tg.try_lock().map(|g| g.is_some()).unwrap_or(false) && self.default_peer().is_some() && !self.backup_busy.load(Ordering::SeqCst) {
+            let _ = self.backup_now().await;
+        }
+        if self.indice_sujo() && self.indice_tem_conteudo() {
+            return Err("Could not save the index to Telegram before signing out. Your files were kept on this computer. Check the connection and try again.".into());
+        }
+        Ok(())
+    }
+
+    async fn load_index(self: &Arc<Self>, fresh: bool) {
+        self.backup_bloqueado.store(false, Ordering::SeqCst);
+        if fresh {
+            let existia = self.data_dir.join("indice.json").exists();
+            let carregou = self.index.lock().unwrap().load();
+            if !carregou {
+                if existia { self.preservar_indice_corrompido(); self.index.lock().unwrap().reset(); }
+                self.index.lock().unwrap().save_now();
+            }
+            return;
+        }
+        let caminho = self.data_dir.join("indice.json");
+        let existia = caminho.exists();
+        let carregou = self.index.lock().unwrap().load();
+        let vazio = { let ix = self.index.lock().unwrap(); index_store_vazio(&ix) };
+        let base_anterior = self.ler_base();
+        let parcial = if carregou && !vazio {
+            let ix = self.index.lock().unwrap();
+            index_local_parece_parcial(&ix, base_anterior.as_ref())
+        } else { false };
+        let mut estado = classificar_indice_local(carregou, existia, vazio);
+        if parcial { estado = EstadoIndiceLocal::Corrompido; }
+        let mut has_local = estado == EstadoIndiceLocal::Valido;
+        let mut preservado = false;
+        if !has_local && existia { preservado = self.preservar_indice_corrompido().is_some(); }
+        if !has_local && self.restaurar_indice_da_base() { has_local = true; }
+        let estado_busca = if has_local { EstadoIndiceLocal::Valido } else { estado };
+        let conhecido_cfg = self.cfg(|c| c.i64("lastBackupMsgId"));
+        let buscar = conhecido_para_restauracao(estado_busca, conhecido_cfg);
+        let mut bloqueio: Option<String> = None;
         let tg = self.tg.lock().await.clone();
-        if let Some(tg) = tg {
-            if let Some(peer) = self.default_peer() {
-                let conhecido = self.cfg(|c| c.i64("lastBackupMsgId"));
-                let buscar = if has_local { conhecido } else { None };
-                match telegram::buscar_indice(&tg, peer, buscar).await {
-                    Ok(Some((msg_id, data))) => {
-                        if let Some(bytes) = data {
-                            if let Ok(remoto) = serde_json::from_slice::<Value>(&bytes) {
-                                if !has_local {
+        if let (Some(tg), Some(peer)) = (tg, self.default_peer()) {
+            let owner = self.user.lock().unwrap().as_ref().map(|u| u.id).filter(|id| *id > 0);
+            if let Some(owner_id) = owner {
+                match telegram::buscar_indice(&tg, peer, owner_id, buscar).await {
+                    Ok(Some(rem)) => {
+                        if let Some(remoto) = rem.payload {
+                            if !has_local {
+                                if !preservado { let _ = self.preservar_indice_corrompido(); }
+                                let base_ok = self.gravar_base(&remoto);
+                                if let Err(e) = &base_ok { self.log(&format!("Could not save the index base copy: {}", e)); }
+                                {
                                     let mut ix = self.index.lock().unwrap();
                                     ix.from_json(&remoto);
                                     ix.save_now();
-                                    self.gravar_base(&remoto);
-                                    self.cfg_set(|c| { c.set("lastBackupMsgId", msg_id); });
                                     self.log(&format!("Index restored from Telegram ({} files).", ix.stats().files));
-                                } else {
-                                    self.aplicar_remoto(msg_id, &remoto);
                                 }
+                                let sujo = rem.legacy || base_ok.is_err();
+                                self.cfg_set(|c| {
+                                    c.set("lastBackupMsgId", rem.msg_id);
+                                    adicionar_snapshot_historico(c, rem.msg_id);
+                                    c.set("indiceSujo", sujo);
+                                });
+                                if sujo { self.iniciar_backup_agendado(); } else { self.limpar_estado_backup(); }
+                                if base_ok.is_err() {
+                                    self.backup_bloqueado.store(true, Ordering::SeqCst);
+                                    self.log("Index restored, but its local base copy could not be saved; backup is blocked until this is fixed.");
+                                }
+                            } else {
+                                self.aplicar_remoto(rem.msg_id, &remoto, rem.legacy);
                             }
                         }
                     }
-                    Ok(None) => {}
-                    Err(e) => self.log(&format!("Could not read the index from the channel: {}", telegram::traduz(&e))),
+                    Ok(None) => {
+                        if !has_local {
+                            if conhecido_cfg.is_some() {
+                                bloqueio = Some("The saved index backup was not found in the channel.".into());
+                            } else {
+                                let vazio_json = json!({ "app": "xerife-teledisco", "version": 1, "rev": 0, "nodes": [], "meta": {} });
+                                let _ = self.gravar_base(&vazio_json);
+                                let mut ix = self.index.lock().unwrap();
+                                ix.reset();
+                                ix.save_now();
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("Could not read the index from the channel: {}", telegram::traduz(&e));
+                        self.log(&msg);
+                        if !has_local { bloqueio = Some(msg); }
+                    }
                 }
+            } else if !has_local {
+                bloqueio = Some("The main account is not known, so the index cannot be restored.".into());
             }
+        } else if !has_local {
+            bloqueio = Some("Not connected to Telegram, so the index cannot be restored.".into());
+        }
+        if let Some(b) = bloqueio {
+            self.backup_bloqueado.store(true, Ordering::SeqCst);
+            *self.backup_pendente.lock().unwrap() = 0;
+            self.log(&format!("{} The local index was kept; backup is blocked until a valid snapshot is restored.", b));
         }
         let n = { let mut ix = self.index.lock().unwrap(); index::migrar_categorias(&mut ix); ix.stats() };
         self.log(&format!("Index: {} files, {} folders.", n.files, n.dirs));
     }
 
-    fn aplicar_remoto(self: &Arc<Self>, msg_id: i64, remoto: &Value) {
+    fn aplicar_remoto(self: &Arc<Self>, msg_id: i64, remoto: &Value, legacy: bool) {
         let conhecido = self.cfg(|c| c.i64("lastBackupMsgId")).unwrap_or(0);
         if conhecido > 0 && msg_id <= conhecido { return; }
         let prev_parts: Vec<Part> = {
@@ -714,8 +935,20 @@ impl Engine {
             ix.save_now();
             if !igual { ix.changed(); }
         }
-        self.gravar_base(remoto);
-        self.cfg_set(|c| { c.set("lastBackupMsgId", msg_id); });
+        if let Err(e) = self.gravar_base(remoto) { self.log(&format!("Could not save the index base copy: {}", e)); }
+        let precisa_backup = !igual || legacy;
+        self.cfg_set(|c| {
+            c.set("lastBackupMsgId", msg_id);
+            adicionar_snapshot_historico(c, msg_id);
+            c.set("indiceSujo", precisa_backup);
+        });
+        if precisa_backup {
+            *self.backup_pendente.lock().unwrap() = now_ms();
+            *self.backup_retry_em.lock().unwrap() = 0;
+        } else {
+            self.limpar_estado_backup();
+        }
+        if legacy { self.log("Legacy index snapshot loaded; a v2 snapshot will replace it after the next backup."); }
         self.apagar_orfas(prev_parts);
         self.carregar_chave();
         let depois = self.index.lock().unwrap().stats().files;
@@ -726,47 +959,57 @@ impl Engine {
     pub async fn buscar_mudancas(self: &Arc<Self>) -> Result<bool, String> {
         let tg = self.tg.lock().await.clone().ok_or("Not signed in")?;
         let peer = self.default_peer().ok_or("Channel missing")?;
+        let owner_id = self.user.lock().unwrap().as_ref().map(|u| u.id).filter(|id| *id > 0).ok_or("Main account is not known yet")?;
         let conhecido = self.cfg(|c| c.i64("lastBackupMsgId"));
         *self.ultima_busca.lock().unwrap() = now_ms();
-        let r = telegram::buscar_indice(&tg, peer, conhecido).await.map_err(|e| telegram::traduz(&e))?;
+        let r = telegram::buscar_indice(&tg, peer, owner_id, conhecido).await.map_err(|e| telegram::traduz(&e))?;
         match r {
-            Some((msg_id, Some(bytes))) => {
-                if let Ok(remoto) = serde_json::from_slice::<Value>(&bytes) {
-                    self.aplicar_remoto(msg_id, &remoto);
-                    return Ok(true);
-                }
-                Ok(false)
-            }
-            _ => { self.emit(); Ok(false) }
+            Some(rem) => match rem.payload {
+                Some(remoto) => { self.aplicar_remoto(rem.msg_id, &remoto, rem.legacy); Ok(true) }
+                None => { self.emit(); Ok(false) }
+            },
+            None => { self.emit(); Ok(false) }
         }
     }
 
     pub async fn backup_now(self: &Arc<Self>) -> Result<Value, String> {
+        if self.backup_bloqueado.load(Ordering::SeqCst) {
+            return Err("The local index is not trusted because a valid backup could not be restored. It was not uploaded.".into());
+        }
         if self.tg.lock().await.is_none() || self.default_peer().is_none() { return Ok(Value::Null); }
         if self.backup_busy.swap(true, Ordering::SeqCst) { return Ok(Value::Null); }
-        *self.backup_pendente.lock().unwrap() = 0;
         let res: Result<(), String> = async {
-            let _ = self.buscar_mudancas().await;
+            // Never upload blindly: fail the backup if the remote index cannot be checked.
+            backup_pode_enviar(self.buscar_mudancas().await)?;
             let tg = self.tg.lock().await.clone().ok_or("Not signed in")?;
             let peer = self.default_peer().ok_or("Channel missing")?;
-            let old = self.cfg(|c| c.i64("lastBackupMsgId"));
-            let json = { let mut ix = self.index.lock().unwrap(); ix.to_json() };
-            let bytes = serde_json::to_vec(&json).map_err(|e| e.to_string())?;
+            let owner_id = self.user.lock().unwrap().as_ref().map(|u| u.id).filter(|id| *id > 0).ok_or("Main account is not known yet")?;
+            let json = { let ix = self.index.lock().unwrap(); ix.to_json() };
             let rev = json.get("rev").and_then(|v| v.as_i64()).unwrap_or(0);
-            let id = telegram::backup_index(&tg, peer, &bytes, rev, self.pacer.clone(), self.gate.clone()).await.map_err(|e| telegram::traduz(&e))?;
-            self.cfg_set(|c| { c.set("lastBackupMsgId", id); });
-            self.gravar_base(&json);
-            if let Some(o) = old { if o != id { let _ = telegram::apagar_mensagens(&tg, peer, &[o]).await; } }
+            let snapshot = telegram::criar_snapshot_indice(&json)?;
+            let id = telegram::backup_index(&tg, peer, owner_id, &snapshot, rev, self.pacer.clone(), self.gate.clone()).await.map_err(|e| telegram::traduz(&e))?;
+            // backup_index read the new message back and verified it before returning. Only now
+            // record it, clear the dirty flag and allow pruning older snapshots.
+            let remover = self.registrar_backup_confirmado(id, &json)?;
+            if !remover.is_empty() {
+                if let Err(e) = telegram::apagar_mensagens(&tg, peer, &remover).await {
+                    self.log(&format!("Old index snapshots were kept (could not remove them now): {}", telegram::traduz(&e)));
+                }
+            }
             self.log(&format!("Index saved to Telegram (rev {}).", rev));
             Ok(())
         }.await;
         self.backup_busy.store(false, Ordering::SeqCst);
-        res?;
-        Ok(json!({ "ok": true }))
+        match res {
+            Ok(()) => Ok(json!({ "ok": true })),
+            Err(e) => { self.marcar_backup_falhou(&e); Err(e) }
+        }
     }
 
     fn iniciar_backup_agendado(self: &Arc<Self>) {
         *self.backup_pendente.lock().unwrap() = now_ms();
+        *self.backup_retry_em.lock().unwrap() = 0;
+        self.cfg_set(|c| c.set("indiceSujo", true));
     }
 
     // ---------- timers ----------
@@ -804,9 +1047,13 @@ impl Engine {
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                 if eng.timers_gen.load(Ordering::SeqCst) != gen { break; }
                 tick += 1;
-                // save index backup 30 s after the last change
+                // save index backup 30 s after the last change; failed backups retry with backoff
                 let pend = *eng.backup_pendente.lock().unwrap();
-                if pend > 0 && now_ms() - pend > 30000 && !eng.backup_busy.load(Ordering::SeqCst) && eng.tg.try_lock().map(|g| g.is_some()).unwrap_or(false) {
+                let retry_em = *eng.backup_retry_em.lock().unwrap();
+                let agora = now_ms();
+                if !eng.backup_bloqueado.load(Ordering::SeqCst) && eng.indice_sujo() && pend > 0
+                    && agora >= pend.saturating_add(30_000) && agora >= retry_em
+                    && !eng.backup_busy.load(Ordering::SeqCst) && eng.tg.try_lock().map(|g| g.is_some()).unwrap_or(false) {
                     let e2 = eng.clone();
                     tokio::spawn(async move { if let Err(e) = e2.backup_now().await { e2.log(&format!("Index backup failed: {}", e)); } });
                 }
@@ -1222,16 +1469,24 @@ impl Engine {
 
     // ---------- logout / shutdown ----------
     pub async fn logout(self: &Arc<Self>) -> Result<(), String> {
+        // Fail closed: do not sign out or delete the local index while unbacked-up data exists.
+        self.garantir_indice_seguro_para_sair().await?;
         self.pool_parar(true).await;
         self.shutdown().await;
+        // A change during shutdown or a failed last attempt keeps all local files/config intact.
+        self.garantir_indice_seguro_para_sair().await?;
         if let Some(tg) = self.tg.lock().await.clone() { telegram::sair(&tg).await; }
         *self.tg.lock().await = None;
-        self.cfg_set(|c| { c.set("session", ""); c.remove("session_marker"); c.remove("channel"); c.remove("lastBackupMsgId"); c.set("chaveCifra", ""); c.set("cifrar", false); });
+        self.cfg_set(|c| {
+            c.set("session", ""); c.remove("session_marker"); c.remove("channel"); c.remove("lastBackupMsgId");
+            c.remove("indexSnapshots"); c.remove("indiceSujo"); c.set("chaveCifra", ""); c.set("cifrar", false);
+        });
         *self.cifra_key.lock().unwrap() = None;
+        self.limpar_estado_backup();
+        self.backup_bloqueado.store(false, Ordering::SeqCst);
         let _ = std::fs::remove_file(self.data_dir.join("indice.json"));
         let _ = std::fs::remove_file(self.arq_base());
-        let _ = std::fs::remove_file(self.data_dir.join("session.json"));
-        let _ = std::fs::remove_file(self.data_dir.join("session.json.bak"));
+        telegram::apagar_sessao(&self.data_dir.join("session.json"));
         self.index.lock().unwrap().reset();
         *self.user.lock().unwrap() = None;
         self.set_status("desconectado");
@@ -1243,13 +1498,15 @@ impl Engine {
         // finish pending pool work without removing the accounts: sessions stay for the next start
         {
             let pend = self.pool_login.lock().await.take();
-            if let Some(l) = pend { l.tg.client.disconnect(); let _ = std::fs::remove_file(&l.tmp_file); }
+            if let Some(l) = pend { l.tg.client.disconnect(); telegram::apagar_sessao(&l.tmp_file); }
             let ws: Vec<Arc<crate::pool::PoolWorker>> = self.pool_workers.lock().unwrap().clone();
             for w in ws { w.tg.session.persist(); }
         }
         let _ = self.mounter.unmount().await;
-        if !self.backup_busy.load(Ordering::SeqCst) && self.default_peer().is_some() && self.tg.try_lock().map(|g| g.is_some()).unwrap_or(false) {
-            if *self.backup_pendente.lock().unwrap() > 0 { let _ = self.backup_now().await; }
+        if !self.backup_bloqueado.load(Ordering::SeqCst) && self.indice_sujo()
+            && !self.backup_busy.load(Ordering::SeqCst) && self.default_peer().is_some()
+            && self.tg.try_lock().map(|g| g.is_some()).unwrap_or(false) {
+            if let Err(e) = self.backup_now().await { self.log(&format!("Index backup failed on shutdown, local index kept: {}", e)); }
         }
         self.index.lock().unwrap().save_now();
         if let Some(d) = self.server.lock().unwrap().take() { d.close(); }
@@ -1314,5 +1571,233 @@ fn qr_svg_data_url(text: &str) -> Option<String> {
     }
     let svg = format!("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {w} {w}\" shape-rendering=\"crispEdges\"><rect width=\"100%\" height=\"100%\" fill=\"#ffffff\"/><g fill=\"#04121a\">{rects}</g></svg>");
     Some(format!("data:image/svg+xml;base64,{}", base64::engine::general_purpose::STANDARD.encode(svg)))
+}
+
+#[cfg(test)]
+mod backup_tests {
+    use super::*;
+    use std::path::Path;
+
+    fn test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("t2d-backup-test-{}-{}", tag, rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn test_engine(dir: &Path) -> Arc<Engine> {
+        Engine::new(
+            dir.to_path_buf(),
+            PathBuf::from("rclone.exe"),
+            PathBuf::from("winfsp.msi"),
+            Config::load(dir),
+            Box::new(|| {}),
+            Box::new(|_| {}),
+            tokio::runtime::Handle::current(),
+        )
+    }
+
+    fn empty_index_json() -> Value {
+        json!({ "app": "xerife-teledisco", "version": 1, "rev": 0, "nodes": [], "meta": {} })
+    }
+
+    fn base_index_json(rev: i64) -> Value {
+        json!({
+            "app": "xerife-teledisco", "version": 1, "rev": rev, "nodes": [
+                { "path": "/", "type": "dir" },
+                { "path": "/a.txt", "type": "file", "size": 1, "parts": [{ "msgId": 5, "size": 1 }], "mtime": 1, "ctime": 1 }
+            ], "meta": {}
+        })
+    }
+
+    #[test]
+    fn parseable_empty_local_index_is_suspect_and_cannot_use_known_id_shortcut() {
+        let dir = test_dir("empty");
+        let path = dir.join("indice.json");
+        std::fs::write(&path, serde_json::to_vec(&empty_index_json()).unwrap()).unwrap();
+        let mut ix = IndexStore::new(path, None);
+        assert!(ix.load(), "empty JSON is parseable");
+        assert!(index_store_vazio(&ix));
+        let estado = classificar_indice_local(true, true, true);
+        assert_eq!(estado, EstadoIndiceLocal::Vazio);
+        assert_eq!(conhecido_para_restauracao(estado, Some(500)), None, "empty local index must not suppress remote restore");
+        assert_eq!(conhecido_para_restauracao(EstadoIndiceLocal::Valido, Some(500)), Some(500));
+        assert_eq!(conhecido_para_restauracao(EstadoIndiceLocal::Corrompido, Some(500)), None);
+        assert_eq!(conhecido_para_restauracao(EstadoIndiceLocal::Ausente, Some(500)), None);
+        assert_eq!(classificar_indice_local(false, true, false), EstadoIndiceLocal::Corrompido);
+        assert_eq!(classificar_indice_local(false, false, false), EstadoIndiceLocal::Ausente);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn empty_parseable_index_is_preserved_and_blocks_backup_without_restore() {
+        let dir = test_dir("empty-load");
+        let mut cfg = Config::load(&dir);
+        cfg.set("lastBackupMsgId", 500);
+        cfg.save();
+        std::fs::write(dir.join("indice.json"), serde_json::to_vec(&empty_index_json()).unwrap()).unwrap();
+        let eng = test_engine(&dir);
+        eng.load_index(false).await; // no TG client in this unit test: restore cannot complete
+        assert!(eng.backup_bloqueado.load(Ordering::SeqCst));
+        assert!(eng.backup_now().await.is_err(), "a blocked/untrusted local index must never be uploaded");
+        let preserved: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("indice.json.corrupt-"))
+            .collect();
+        assert!(!preserved.is_empty(), "the empty local index must be preserved before replacement");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn corrupt_local_index_is_preserved_as_corrupt_copy() {
+        let dir = test_dir("corrupt");
+        std::fs::write(dir.join("indice.json"), b"{not-json").unwrap();
+        let eng = test_engine(&dir);
+        eng.load_index(false).await;
+        let copy = std::fs::read_dir(&dir).unwrap().flatten()
+            .find(|e| e.file_name().to_string_lossy().starts_with("indice.json.corrupt-"))
+            .expect("corrupt local index copy");
+        assert_eq!(std::fs::read(copy.path()).unwrap(), b"{not-json");
+        assert!(eng.backup_bloqueado.load(Ordering::SeqCst));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_retention_keeps_newest_and_never_returns_new_snapshot() {
+        assert_eq!(calcular_retencao_snapshots(&[1, 2, 3], 4, 3), (vec![2, 3, 4], vec![1]));
+        let (manter, remover) = calcular_retencao_snapshots(&[8, 9, 10], 10, 2);
+        assert_eq!(manter, vec![9, 10]);
+        assert_eq!(remover, vec![8]);
+        let (manter, remover) = calcular_retencao_snapshots(&[100], 50, 1);
+        assert!(manter.contains(&50), "the snapshot just uploaded must be kept");
+        assert!(!remover.contains(&50), "the snapshot just uploaded must never be pruned");
+    }
+
+    #[test]
+    fn backup_retry_backoff_is_capped() {
+        assert_eq!(backup_retry_delay(1), BACKUP_RETRY_BASE_MS);
+        assert_eq!(backup_retry_delay(2), BACKUP_RETRY_BASE_MS * 2);
+        assert_eq!(backup_retry_delay(100), BACKUP_RETRY_MAX_MS);
+        assert!(backup_pode_enviar(Err("remote check failed".into())).is_err(), "remote fetch error must abort backup");
+        assert_eq!(backup_pode_enviar(Ok(true)).unwrap(), true);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dirty_flag_persists_across_restart_and_failure_sets_retry() {
+        let dir = test_dir("dirty");
+        let mut cfg = Config::load(&dir);
+        cfg.set("indiceSujo", true);
+        cfg.set("lastBackupMsgId", 40);
+        cfg.save();
+        let eng = test_engine(&dir);
+        assert!(*eng.backup_pendente.lock().unwrap() > 0, "dirty index must schedule a backup after start");
+        eng.marcar_backup_falhou("network down");
+        assert!(eng.cfg(|c| c.bool_or("indiceSujo", false)));
+        let persisted = Config::load(&dir);
+        assert!(persisted.bool_or("indiceSujo", false), "failure must persist the dirty flag");
+        assert!(*eng.backup_retry_em.lock().unwrap() > now_ms());
+        let restarted = test_engine(&dir);
+        assert!(*restarted.backup_pendente.lock().unwrap() > 0, "restart must retry a pending dirty backup");
+        assert!(restarted.cfg(|c| c.bool_or("indiceSujo", false)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn confirmed_backup_clears_dirty_only_after_base_write_and_prunes_old_ids() {
+        let dir = test_dir("confirm");
+        let mut cfg = Config::load(&dir);
+        cfg.set("indiceSujo", true);
+        cfg.set("lastBackupMsgId", 20);
+        cfg.set("indexSnapshots", json!([8, 9, 10, 20]));
+        cfg.save();
+        let eng = test_engine(&dir);
+        eng.iniciar_backup_agendado();
+        let base = base_index_json(2);
+        let mut removed_total = Vec::new();
+        let first = eng.registrar_backup_confirmado(21, &base).unwrap();
+        removed_total.extend(first);
+        for id in 22..=26 {
+            let rem = eng.registrar_backup_confirmado(id, &base).unwrap();
+            assert!(!rem.contains(&id), "new snapshot must not be in prune list");
+            removed_total.extend(rem);
+        }
+        assert!(!eng.cfg(|c| c.bool_or("indiceSujo", false)));
+        assert_eq!(eng.cfg(|c| c.i64("lastBackupMsgId")), Some(26));
+        assert_eq!(*eng.backup_pendente.lock().unwrap(), 0);
+        let hist = eng.cfg(|c| historico_snapshots(c));
+        assert_eq!(hist.len(), INDEX_KEEP_SNAPSHOTS);
+        assert!(hist.contains(&26) && !hist.contains(&8));
+        assert!(removed_total.contains(&8) && removed_total.contains(&20));
+        let saved_base: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("indice-base.json")).unwrap()).unwrap();
+        assert_eq!(saved_base, base);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn logout_guard_keeps_local_index_when_dirty_backup_is_not_confirmed() {
+        let dir = test_dir("logout");
+        let mut cfg = Config::load(&dir);
+        cfg.set("indiceSujo", true);
+        cfg.save();
+        std::fs::write(dir.join("indice.json"), serde_json::to_vec(&base_index_json(1)).unwrap()).unwrap();
+        let eng = test_engine(&dir);
+        {
+            let mut ix = eng.index.lock().unwrap();
+            ix.from_json(&base_index_json(1));
+            ix.save_now();
+        }
+        let blocked = eng.garantir_indice_seguro_para_sair().await;
+        assert!(blocked.is_err(), "offline dirty index must block logout");
+        assert!(dir.join("indice.json").exists(), "local index must be retained on failed backup");
+        assert!(eng.cfg(|c| c.bool_or("indiceSujo", false)), "dirty flag must be retained");
+
+        // After a confirmed backup clears the dirty state, leaving is allowed and local files remain
+        // until the caller chooses to delete them.
+        eng.cfg_set(|c| c.set("indiceSujo", false));
+        eng.limpar_estado_backup();
+        assert!(eng.garantir_indice_seguro_para_sair().await.is_ok());
+        assert!(dir.join("indice.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn two_file_index(rev: i64) -> Value {
+        json!({
+            "app": "xerife-teledisco", "version": 1, "rev": rev, "nodes": [
+                { "path": "/", "type": "dir" },
+                { "path": "/a.txt", "type": "file", "size": 1, "parts": [{ "msgId": 5, "size": 1 }], "mtime": 1, "ctime": 1 },
+                { "path": "/b.txt", "type": "file", "size": 1, "parts": [{ "msgId": 6, "size": 1 }], "mtime": 1, "ctime": 1 }
+            ], "meta": {}
+        })
+    }
+
+    #[test]
+    fn partial_local_index_missing_base_node_without_tombstone_is_detected() {
+        let dir = test_dir("partial-pure");
+        let mut ix = IndexStore::new(dir.join("indice.json"), None);
+        ix.from_json(&base_index_json(2)); // only /a.txt, base below has /a.txt + /b.txt
+        let base = two_file_index(3);
+        assert!(index_local_parece_parcial(&ix, Some(&base)), "/b.txt is missing without a tombstone");
+        ix.meta.insert("tombstones".into(), json!({ "/b.txt": now_ms() }));
+        assert!(!index_local_parece_parcial(&ix, Some(&base)), "explicit tombstone explains the deletion");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn partial_local_index_is_preserved_and_restored_from_base() {
+        let dir = test_dir("partial-load");
+        let mut cfg = Config::load(&dir);
+        cfg.set("lastBackupMsgId", 700);
+        cfg.save();
+        std::fs::write(dir.join("indice.json"), serde_json::to_vec(&base_index_json(2)).unwrap()).unwrap();
+        std::fs::write(dir.join("indice-base.json"), serde_json::to_vec(&two_file_index(3)).unwrap()).unwrap();
+        let eng = test_engine(&dir);
+        eng.load_index(false).await; // no TG client: base restore must recover the missing node
+        assert_eq!(eng.index.lock().unwrap().stats().files, 2);
+        assert!(!eng.backup_bloqueado.load(Ordering::SeqCst));
+        let copy = std::fs::read_dir(&dir).unwrap().flatten()
+            .find(|e| e.file_name().to_string_lossy().starts_with("indice.json.corrupt-"))
+            .expect("partial local index copy must be preserved");
+        let copied: Value = serde_json::from_slice(&std::fs::read(copy.path()).unwrap()).unwrap();
+        assert_eq!(copied.as_object().unwrap()["nodes"].as_array().unwrap().len(), 2); // root + /a.txt
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
