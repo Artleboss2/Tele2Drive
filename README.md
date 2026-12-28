@@ -238,7 +238,10 @@ cargo build --release --features public
 ```
 
 `--features public` builds the public variant shipped in the releases (the "Change app key" button);
-without it the app uses the personal variant. The binary is `rust/target/release/tele2drive.exe`. Put it next to `vendor\rclone.exe` and
+without it the app uses the personal variant. On Windows the exe icon is embedded at build time
+with the Windows SDK resource compiler (`rc.exe`, found on `PATH` or in the newest Windows Kits 10
+folder); without it the build still works but the exe keeps the default icon. The binary is
+`rust/target/release/tele2drive.exe`. Put it next to `vendor\rclone.exe` and
 `vendor\winfsp.msi`; data (config, session, index, cache) is stored in `Tele2Drive-dados` next to
 the exe, like the portable Electron build. Set `T2D_DATA_DIR` to use another data folder.
 
