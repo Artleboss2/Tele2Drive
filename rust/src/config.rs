@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const SECRET_KEYS: [&str; 3] = ["apiHash", "session", "chaveCifra"];
-const APP_VERSION: &str = "0.12.1";
+const APP_VERSION: &str = "0.13.0";
 
 #[repr(C)]
 struct DataBlob { cb_data: u32, pb_data: *mut u8 }
