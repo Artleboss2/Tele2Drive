@@ -35,6 +35,14 @@ pub struct PoolAccount {
     pub channel_hash: String,
     #[serde(default)]
     pub added_at: i64,
+    /// True for helper accounts (Telegram bots created with @BotFather): no phone number.
+    #[serde(default)]
+    pub bot: bool,
+    #[serde(default)]
+    pub username: String,
+    /// Access hash of the account's user, saved so the channel lookup works after a restart.
+    #[serde(default)]
+    pub user_hash: i64,
 }
 
 /// A ready extra account used for uploads.
@@ -170,6 +178,8 @@ impl Engine {
                 "id": c.id,
                 "name": if c.name.is_empty() { c.phone.clone() } else { c.name.clone() },
                 "phone": c.phone,
+                "bot": c.bot,
+                "username": c.username,
                 "pronto": pronto,
                 "erro": erro,
             })
@@ -181,7 +191,19 @@ impl Engine {
             "ativas": ativas,
             "total": if logado { 1 + contas.len() } else { contas.len() },
             "login": self.pool_login_ui.lock().unwrap().clone(),
+            "criando": self.pool_bots_prog.lock().unwrap().clone(),
+            "botsAviso": self.pool_bots_aviso.lock().unwrap().clone(),
         })
+    }
+
+    async fn pool_user_hash(&self, main: &TgClient, meta: &PoolAccount) -> i64 {
+        if meta.user_hash != 0 { return meta.user_hash; }
+        if meta.bot && !meta.username.is_empty() {
+            if let Ok((uid, h)) = telegram::resolver_usuario(main, &meta.username, true).await {
+                if uid == meta.user_id { return h; }
+            }
+        }
+        0
     }
 
     fn pool_criar_worker(&self, meta: &PoolAccount, tg: TgClient) -> Result<Arc<PoolWorker>, String> {
@@ -231,15 +253,17 @@ impl Engine {
         self.log(&format!("Account pool: connecting {} account(s)...", contas.len()));
         self.emit();
         let mut ok = 0usize;
-        let mut hashes: Vec<(String, String)> = Vec::new();
+        let mut hashes: Vec<(String, String, i64)> = Vec::new();
         for meta in &contas {
+            let nome = if !meta.name.is_empty() { meta.name.clone() } else if !meta.username.is_empty() { format!("@{}", meta.username) } else { meta.phone.clone() };
             let path = self.pool_session_path(&meta.id);
             if !path.exists() {
                 self.pool_errors.lock().unwrap().insert(meta.id.clone(), "Session file missing. Remove the account and add it again.".into());
+                self.log(&format!("Account pool: {} is not ready: its session file is missing.", nome));
                 self.emit();
                 continue;
             }
-            let res: Result<(TgClient, String, TgUser), String> = async {
+            let res: Result<(TgClient, String, i64, TgUser), String> = async {
                 let sess = telegram::FileSession::load(path.clone());
                 let tg = telegram::connect(sess, api_id, api_hash.clone()).await?;
                 let autorizado = match tokio::time::timeout(std::time::Duration::from_secs(20), telegram::existe_sessao(&tg)).await {
@@ -255,34 +279,48 @@ impl Engine {
                 };
                 if me.id != meta.user_id { tg.client.disconnect(); return Err("Saved session belongs to another account. Remove the account and add it again.".into()); }
                 let salvo = if meta.channel_hash.is_empty() { None } else { Some(meta.channel_hash.as_str()) };
-                let w_hash = match telegram::garantir_membro_admin(&main_tg, &ch, &tg, meta.user_id, salvo).await {
-                    Ok(h) => h,
-                    Err(e) => { tg.client.disconnect(); return Err(e); }
+                let (w_hash, u_hash) = if meta.bot {
+                    match telegram::garantir_bot_admin(&main_tg, &ch, &tg, meta.user_id, &meta.username, salvo).await {
+                        Ok(x) => x,
+                        Err(e) => { tg.client.disconnect(); return Err(e); }
+                    }
+                } else {
+                    match telegram::garantir_membro_admin(&main_tg, &ch, &tg, meta.user_id, salvo, meta.user_hash).await {
+                        Ok(x) => x,
+                        Err(e) => { tg.client.disconnect(); return Err(e); }
+                    }
                 };
-                Ok((tg, w_hash, me))
+                Ok((tg, w_hash, u_hash, me))
             }.await;
             match res {
-                Ok((tg, w_hash, me)) => {
+                Ok((tg, w_hash, u_hash, me)) => {
                     let mut meta2 = meta.clone();
-                    if !w_hash.is_empty() && meta2.channel_hash != w_hash {
+                    if !w_hash.is_empty() && (meta2.channel_hash != w_hash || meta2.user_hash != u_hash) {
                         meta2.channel_hash = w_hash.clone();
-                        hashes.push((meta.id.clone(), w_hash));
+                        meta2.user_hash = u_hash;
+                        hashes.push((meta.id.clone(), w_hash, u_hash));
                     }
                     if meta2.name.is_empty() {
-                        meta2.name = if me.name.is_empty() { telefone_com_mais(&meta.phone) } else { me.name };
+                        meta2.name = if meta.bot { format!("Helper @{}", meta.username) } else if me.name.is_empty() { telefone_com_mais(&meta.phone) } else { me.name };
                     }
-                    if meta2.phone.is_empty() { meta2.phone = telefone_com_mais(me.phone.as_str()); }
+                    if meta2.phone.is_empty() && !meta2.bot { meta2.phone = telefone_com_mais(me.phone.as_str()); }
+                    let nome2 = if meta2.name.is_empty() { telefone_com_mais(&meta2.phone) } else { meta2.name.clone() };
                     match self.pool_criar_worker(&meta2, tg) {
                         Ok(w) => {
                             self.pool_workers.lock().unwrap().push(w);
                             self.pool_errors.lock().unwrap().remove(&meta.id);
+                            self.log(&format!("Account pool: {} is ready.", nome2));
                             ok += 1;
                         }
-                        Err(e) => { self.pool_errors.lock().unwrap().insert(meta.id.clone(), e); }
+                        Err(e) => {
+                            self.log(&format!("Account pool: {} could not start: {}", nome2, e));
+                            self.pool_errors.lock().unwrap().insert(meta.id.clone(), e);
+                        }
                     }
                 }
                 Err(e) => {
                     let msg = if e == "timeout" { "Telegram did not answer. It will try again next time you open the app.".to_string() } else { telegram::traduz(&e) };
+                    self.log(&format!("Account pool: {} is not ready: {}", nome, msg));
                     self.pool_errors.lock().unwrap().insert(meta.id.clone(), msg);
                 }
             }
@@ -292,7 +330,10 @@ impl Engine {
         if !hashes.is_empty() {
             let (en, mut lista) = self.pool_cfg();
             for c in lista.iter_mut() {
-                if let Some((_, h)) = hashes.iter().find(|(id, _)| id == &c.id) { c.channel_hash = h.clone(); }
+                if let Some((_, h, uh)) = hashes.iter().find(|(id, _, _)| id == &c.id) {
+                    c.channel_hash = h.clone();
+                    c.user_hash = *uh;
+                }
             }
             self.pool_cfg_gravar(en, &lista);
         }
@@ -306,6 +347,165 @@ impl Engine {
         self.log(&format!("Account pool: {}.", if ativo { "on" } else { "off" }));
         self.emit();
         Ok(self.pool_estado())
+    }
+
+    // ---------- helper accounts (bots created with @BotFather, no phone number needed) ----------
+    /// Starts creating `quantos` helper accounts in the background and returns the pool state
+    /// right away. Progress and the final message show up in `pool_estado` (`criando` and
+    /// `botsAviso`). Each helper is created by the main account with @BotFather, added to the
+    /// channel as an admin that can only post, signed in with its token, and saved like any
+    /// other extra account.
+    pub async fn pool_criar_bots(self: &Arc<Self>, quantos: usize) -> Result<Value, String> {
+        if self.tg_handle_block().is_none() || self.canal_info().is_none() {
+            return Err("Sign in with the main account first.".into());
+        }
+        if self.api_key().is_none() { return Err("No Telegram app key. Enter your api_id and api_hash first.".into()); }
+        let (_, contas) = self.pool_cfg();
+        let restante = POOL_MAX.saturating_sub(1 + contas.len());
+        if restante == 0 {
+            return Err(format!("You already have {} accounts connected (the main account counts as one). Remove one first.", POOL_MAX));
+        }
+        let n = quantos.clamp(1, restante);
+        if self.pool_bots_criando.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+            return Err("Helper accounts are already being created. Wait for it to finish.".into());
+        }
+        *self.pool_bots_prog.lock().unwrap() = json!({ "feito": 0, "total": n });
+        *self.pool_bots_aviso.lock().unwrap() = String::new();
+        self.log(&format!("Account pool: creating {} helper account(s) with @BotFather...", n));
+        self.emit();
+        let e = self.clone();
+        self.rt.spawn(async move {
+            let (aviso, ok) = match e.pool_criar_bots_executar(n).await {
+                Ok(q) => (format!("{} helper account(s) created and ready.", q), true),
+                Err((q, msg)) => (if q > 0 { format!("Created {} of {} helper account(s). {}", q, n, msg) } else { msg }, false),
+            };
+            *e.pool_bots_aviso.lock().unwrap() = aviso.clone();
+            e.log(&format!("Account pool: {}{}", if ok { "" } else { "helper accounts: " }, aviso));
+            e.pool_bots_criando.store(false, Ordering::SeqCst);
+            *e.pool_bots_prog.lock().unwrap() = Value::Null;
+            e.emit();
+        });
+        Ok(self.pool_estado())
+    }
+
+    async fn pool_criar_bots_executar(self: &Arc<Self>, total: usize) -> Result<usize, (usize, String)> {
+        let mut feito = 0usize;
+        for i in 0..total {
+            match self.pool_criar_um_bot(i == 0).await {
+                Ok(()) => {
+                    feito += 1;
+                    *self.pool_bots_prog.lock().unwrap() = json!({ "feito": feito, "total": total });
+                    self.emit();
+                    if i + 1 < total { tokio::time::sleep(std::time::Duration::from_millis(1800)).await; }
+                }
+                Err(e) => return Err((feito, e)),
+            }
+        }
+        Ok(feito)
+    }
+
+    fn pool_apagar_sessao(&self, dest: &std::path::Path) {
+        let _ = std::fs::remove_file(dest);
+        let _ = std::fs::remove_file(dest.with_extension("json.bak"));
+        let _ = std::fs::remove_file(dest.with_extension("json.tmp"));
+    }
+
+    /// Takes a helper bot back out of the channel when its creation could not finish, and logs
+    /// it if Telegram does not confirm.
+    async fn pool_tirar_bot(&self, main: &TgClient, ch: &ChannelInfo, bot: &telegram::BotCriado) {
+        if let Err(e) = telegram::remover_do_canal(main, ch, bot.id, bot.user_hash).await {
+            self.log(&format!("Account pool: could not remove the helper @{} from the channel: {}", bot.username, e));
+        }
+    }
+
+    async fn pool_criar_um_bot(self: &Arc<Self>, primeiro: bool) -> Result<(), String> {
+        let Some(main_tg) = self.tg_handle_block() else { return Err("Sign in with the main account first.".into()); };
+        let Some(ch) = self.canal_info() else { return Err("The storage channel is missing. Sign in again with the main account.".into()); };
+        let Some((api_id, api_hash)) = self.api_key() else { return Err("No Telegram app key. Enter your api_id and api_hash first.".into()); };
+        let numero = { let (_, contas) = self.pool_cfg(); contas.len() + 1 };
+        let nome = format!("Tele2Drive helper {}", numero);
+        let criado = telegram::criar_bot(&main_tg, &nome, primeiro).await?;
+        let falha = |e: String| -> String { format!("@{} is not in the pool: {}", criado.username, e) };
+        if let Err(e) = telegram::admin_bot(&main_tg, &ch, criado.id, criado.user_hash).await {
+            return Err(falha(format!("Telegram did not accept it as a channel admin ({})", e)));
+        }
+        let _ = std::fs::create_dir_all(self.pool_dir());
+        let dest = self.pool_session_path(&criado.id.to_string());
+        self.pool_apagar_sessao(&dest);
+        let sess = telegram::FileSession::load(dest.clone());
+        let (b_tg, me, mut updates) = match telegram::bot_entrar(sess, api_id, api_hash, &criado.token).await {
+            Ok(x) => x,
+            Err(e) => {
+                self.pool_apagar_sessao(&dest);
+                self.pool_tirar_bot(&main_tg, &ch, &criado).await;
+                return Err(falha(format!("its sign in failed ({})", e)));
+            }
+        };
+        let Ok(channel_id) = ch.id.parse::<i64>() else {
+            self.pool_apagar_sessao(&dest);
+            b_tg.client.disconnect();
+            drop(updates);
+            self.pool_tirar_bot(&main_tg, &ch, &criado).await;
+            return Err(falha("the channel id is not valid".into()));
+        };
+        if me.id != criado.id {
+            self.pool_apagar_sessao(&dest);
+            b_tg.client.disconnect();
+            drop(updates);
+            self.pool_tirar_bot(&main_tg, &ch, &criado).await;
+            return Err(falha("Telegram returned another account for this token".into()));
+        }
+        // Bots have no dialog list, so the channel access hash comes from an update carrying the
+        // channel: the one Telegram sends when the bot becomes an admin, or (when that one does
+        // not arrive) from a tiny temporary post in the channel that is deleted right after.
+        let mut w_hash = telegram::esperar_hash_do_canal(&mut updates, channel_id, std::time::Duration::from_secs(6)).await;
+        if w_hash.is_none() {
+            match telegram::cutucar_canal(&main_tg, &ch).await {
+                Ok(apagou) => {
+                    w_hash = telegram::esperar_hash_do_canal(&mut updates, channel_id, std::time::Duration::from_secs(10)).await;
+                    if !apagou {
+                        self.log("Account pool: could not delete the temporary channel message; delete it by hand in Telegram.");
+                    }
+                }
+                Err(e) => {
+                    self.log(&format!("Account pool: could not post the temporary channel message: {}", e));
+                }
+            }
+        }
+        let Some(w_hash) = w_hash else {
+            self.pool_apagar_sessao(&dest);
+            b_tg.client.disconnect();
+            drop(updates);
+            self.pool_tirar_bot(&main_tg, &ch, &criado).await;
+            return Err(falha("Telegram did not show the channel to it".into()));
+        };
+        telegram::drenar_updates(updates);
+        telegram::cache_channel_hash(&b_tg, channel_id, w_hash).await;
+        b_tg.session.persist();
+        let meta = PoolAccount {
+            id: criado.id.to_string(),
+            name: nome,
+            phone: String::new(),
+            bot: true,
+            username: criado.username.clone(),
+            user_id: criado.id,
+            user_hash: criado.user_hash,
+            channel_hash: w_hash.to_string(),
+            added_at: now_ms(),
+        };
+        let worker = match self.pool_criar_worker(&meta, b_tg) {
+            Ok(w) => w,
+            Err(e) => { self.pool_apagar_sessao(&dest); return Err(falha(e)); }
+        };
+        let (_, mut contas) = self.pool_cfg();
+        contas.retain(|c| c.id != meta.id);
+        contas.push(meta.clone());
+        self.pool_cfg_gravar(true, &contas);
+        self.pool_workers.lock().unwrap().push(worker);
+        self.pool_errors.lock().unwrap().remove(&meta.id);
+        self.log(&format!("Account pool: helper account ready: {} (@{}).", meta.name, meta.username));
+        self.emit();
+        Ok(())
     }
 
     // ---------- adding an account ----------
@@ -436,7 +636,7 @@ impl Engine {
             if let Some(pos) = ws.iter().position(|w| w.id == id) { let old = ws.remove(pos); old.tg.client.disconnect(); }
         }
         self.pool_errors.lock().unwrap().remove(&id);
-        if dest.exists() { let _ = std::fs::remove_file(&dest); }
+        self.pool_apagar_sessao(&dest);
         if let Err(e) = std::fs::rename(&tmp, &dest) {
             return Err(falha(format!("Could not save the account session: {}", e)));
         }
@@ -448,8 +648,9 @@ impl Engine {
                 Err(e) => return Err(format!("Could not connect the new account: {}", e)),
             };
             let salvo = antigo.as_ref().map(|c| c.channel_hash.clone()).filter(|h| !h.is_empty());
-            let w_hash = match telegram::garantir_membro_admin(&main_tg, &ch, &w_tg, me.id, salvo.as_deref()).await {
-                Ok(h) => h,
+            let u_hash_salvo = antigo.as_ref().map(|c| c.user_hash).unwrap_or(0);
+            let (w_hash, u_hash) = match telegram::garantir_membro_admin(&main_tg, &ch, &w_tg, me.id, salvo.as_deref(), u_hash_salvo).await {
+                Ok(x) => x,
                 Err(e) => { w_tg.client.disconnect(); return Err(e); }
             };
             let meta = PoolAccount {
@@ -459,6 +660,9 @@ impl Engine {
                 user_id: me.id,
                 channel_hash: w_hash,
                 added_at: now_ms(),
+                bot: false,
+                username: String::new(),
+                user_hash: u_hash,
             };
             let worker = match self.pool_criar_worker(&meta, w_tg) {
                 Ok(w) => w,
@@ -502,29 +706,35 @@ impl Engine {
         let info = self.canal_info();
         let mut saiu = false;
         let mut erro_canal: Option<String> = None;
+        // Helper bots cannot leave by themselves: the main account removes them from the channel.
         if let (Some(w), Some(ch)) = (worker.as_ref(), info.as_ref()) {
-            if let (Ok(channel_id), Ok(wh)) = (ch.id.parse::<i64>(), meta.channel_hash.parse::<i64>()) {
-                match telegram::sair_do_canal(&w.tg, channel_id, wh).await {
-                    Ok(()) => saiu = true,
-                    Err(e) => {
-                        let m = telegram::traduz(&e);
-                        self.log(&format!("Account pool: could not make {} leave the channel: {}", nome, m));
-                        erro_canal = Some(m);
+            if !meta.bot {
+                if let (Ok(channel_id), Ok(wh)) = (ch.id.parse::<i64>(), meta.channel_hash.parse::<i64>()) {
+                    match telegram::sair_do_canal(&w.tg, channel_id, wh).await {
+                        Ok(()) => saiu = true,
+                        Err(e) => {
+                            let m = telegram::traduz(&e);
+                            self.log(&format!("Account pool: could not make {} leave the channel: {}", nome, m));
+                            erro_canal = Some(m);
+                        }
                     }
                 }
             }
         }
         if !saiu {
             match (main_tg.as_ref(), info.as_ref()) {
-                (Some(main), Some(ch)) => match telegram::remover_do_canal(main, ch, meta.user_id).await {
-                    // true: removed by the owner; false: it is not in the channel anymore.
-                    Ok(_) => { saiu = true; erro_canal = None; }
-                    Err(e) => {
-                        let m = telegram::traduz(&e);
-                        self.log(&format!("Account pool: could not remove {} from the channel: {}", nome, m));
-                        erro_canal = Some(m);
+                (Some(main), Some(ch)) => {
+                    let uh = self.pool_user_hash(main, &meta).await;
+                    match telegram::remover_do_canal(main, ch, meta.user_id, uh).await {
+                        // true: removed by the owner; false: it is not in the channel anymore.
+                        Ok(_) => { saiu = true; erro_canal = None; }
+                        Err(e) => {
+                            let m = telegram::traduz(&e);
+                            self.log(&format!("Account pool: could not remove {} from the channel: {}", nome, m));
+                            erro_canal = Some(m);
+                        }
                     }
-                },
+                }
                 _ => { erro_canal = Some("the main account is not connected".into()); }
             }
         }
@@ -540,7 +750,8 @@ impl Engine {
         contas.remove(pos);
         let removido = { let mut ws = self.pool_workers.lock().unwrap(); ws.iter().position(|w| w.id == id).map(|p| ws.remove(p)) };
         if let Some(w) = removido { w.tg.client.disconnect(); }
-        let _ = std::fs::remove_file(self.pool_session_path(id));
+        let dest = self.pool_session_path(id);
+        self.pool_apagar_sessao(&dest);
         self.pool_errors.lock().unwrap().remove(id);
         self.pool_cfg_gravar(enabled, &contas);
         self.log(&format!("Account removed from the pool: {} (also removed from the channel).", nome));
@@ -562,12 +773,12 @@ impl Engine {
                 let channel_id: i64 = info.as_ref().and_then(|c| c.id.parse().ok()).unwrap_or(0);
                 let wh: i64 = meta.channel_hash.parse().unwrap_or(0);
                 if let Some(w) = workers.iter().find(|w| w.id == meta.id) {
-                    if channel_id != 0 && wh != 0 && telegram::sair_do_canal(&w.tg, channel_id, wh).await.is_ok() { saiu = true; }
-                    w.tg.client.disconnect();
+                    if !meta.bot && channel_id != 0 && wh != 0 && telegram::sair_do_canal(&w.tg, channel_id, wh).await.is_ok() { saiu = true; }
                 }
                 if !saiu {
                     if let (Some(main), Some(ch)) = (main_tg.as_ref(), info.as_ref()) {
-                        let _ = telegram::remover_do_canal(main, ch, meta.user_id).await;
+                        let uh = self.pool_user_hash(main, meta).await;
+                        let _ = telegram::remover_do_canal(main, ch, meta.user_id, uh).await;
                     }
                 }
             }
