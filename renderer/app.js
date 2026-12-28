@@ -133,6 +133,7 @@ function render(s) {
   $('infoPastaCache').textContent = s.pastaCache || '';
   renderCifra(s.cifra);
   renderChave(s.apiKey);
+  renderPool(s.pool, s.user);
 
   const at = $('atividade');
   if (!s.activity.length) { at.innerHTML = '<p class="vazio">No transfers right now.</p>'; amostras.clear(); }
@@ -323,6 +324,95 @@ $('btLimparChave').onclick = async () => {
     carregarOpcoes(); recarregarEstado();
   }
 };
+
+// ---------- multiple accounts (account pool) ----------
+let poolContasAssin = '';
+function renderPool(p, user) {
+  const card = $('cartaoPool');
+  if (!card) return;
+  card.classList.toggle('oculto', !p);
+  if (!p) return;
+  $('optPoolAtivo').checked = !!p.enabled;
+  const contas = p.contas || [];
+  const max = p.limite || 20;
+  const total = 1 + contas.length;
+  $('poolResumo').textContent = `${total} of ${max} account(s) connected (the main account counts as one).`;
+  $('poolEstado').textContent = !p.enabled
+    ? 'Pool off: uploads use only the main account.'
+    : p.ativas >= 2
+      ? `Pool on: ${p.ativas} accounts send files in turns, in parallel, each one with the Balanced pace.`
+      : contas.length
+        ? 'Pool on, but no extra account is ready right now. Uploads use only the main account until one connects.'
+        : 'Add at least one more account below to use the pool.';
+  const assin = JSON.stringify(contas);
+  if (assin !== poolContasAssin) {
+    poolContasAssin = assin;
+    const box = $('poolContas');
+    box.innerHTML = '';
+    const linha = (nome, estado, classe, id) => {
+      const row = document.createElement('div');
+      row.className = 'conv';
+      row.innerHTML = '<span class="t"></span><span class="tag"></span>';
+      row.querySelector('.t').textContent = nome;
+      const tag = row.querySelector('.tag');
+      tag.textContent = estado;
+      if (classe) tag.classList.add(classe);
+      if (id) {
+        const b = document.createElement('button');
+        b.className = 'sec'; b.textContent = 'Remove';
+        b.onclick = async () => {
+          if (!confirm(`Remove ${nome} from the pool? It also leaves the private channel.`)) return;
+          if (await chamar(b, 'poolRemover', id)) toast('Account removed from the pool.');
+          recarregarEstado();
+        };
+        row.appendChild(b);
+      }
+      box.appendChild(row);
+    };
+    const eu = user ? (user.name || user.phone) : '';
+    linha('Main account' + (eu ? ` — ${eu}` : ''), 'always in use', 'pool-ok');
+    for (const c of contas) {
+      const nome = (c.name || c.phone || c.id) + (c.name && c.phone ? ` (${c.phone})` : '');
+      linha(nome, c.pronto ? 'ready' : (c.erro || 'connecting...'), c.pronto ? 'pool-ok' : (c.erro ? 'pool-erro' : ''), c.id);
+    }
+  }
+  const login = p.login;
+  const cheio = total >= max;
+  $('poolBoxTel').classList.toggle('oculto', !!login || cheio);
+  $('poolBoxCod').classList.toggle('oculto', !login || login.etapa !== 'codigo');
+  $('poolBoxSenha').classList.toggle('oculto', !login || login.etapa !== 'senha');
+  $('poolAviso').classList.toggle('oculto', !cheio);
+  if (cheio) $('poolAviso').textContent = `Limit reached: ${max} accounts connected. Remove one to add another.`;
+  if (login) $('poolTelEnviado').textContent = login.phone || '';
+}
+$('optPoolAtivo').onchange = async () => {
+  const ativo = $('optPoolAtivo').checked;
+  if (await chamar(null, 'poolAtivar', ativo)) toast(ativo ? 'Account pool on.' : 'Account pool off: uploads use only the main account.');
+  recarregarEstado();
+};
+$('btPoolCodigo').onclick = async () => {
+  const r = await chamar($('btPoolCodigo'), 'poolEnviarCodigo', $('poolTel').value);
+  if (r) { $('poolCod').value = ''; setTimeout(() => $('poolCod').focus(), 50); }
+  recarregarEstado();
+};
+$('btPoolEntrar').onclick = async () => {
+  const r = await chamar($('btPoolEntrar'), 'poolEntrar', $('poolCod').value);
+  if (r && r.needPassword) { $('poolSenha').value = ''; setTimeout(() => $('poolSenha').focus(), 50); }
+  else if (r) { $('poolTel').value = ''; $('poolCod').value = ''; toast('Account added to the pool and to the channel.'); }
+  recarregarEstado();
+};
+$('btPoolSenha').onclick = async () => {
+  const r = await chamar($('btPoolSenha'), 'poolSenha', $('poolSenha').value);
+  $('poolSenha').value = '';
+  if (r) { $('poolTel').value = ''; $('poolCod').value = ''; toast('Account added to the pool and to the channel.'); }
+  recarregarEstado();
+};
+const cancelarLoginPool = async () => { await chamar(null, 'poolCancelarLogin'); recarregarEstado(); };
+$('btPoolCancelar').onclick = cancelarLoginPool;
+$('btPoolCancelar2').onclick = cancelarLoginPool;
+for (const [inp, bt] of [['poolTel', 'btPoolCodigo'], ['poolCod', 'btPoolEntrar'], ['poolSenha', 'btPoolSenha']]) {
+  $(inp).addEventListener('keydown', (e) => { if (e.key === 'Enter') $(bt).click(); });
+}
 
 // ---------- optional encryption ----------
 function renderCifra(c) {
