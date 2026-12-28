@@ -206,6 +206,32 @@
       <p class="dica" id="infoMiniaturas"></p>
       <div class="acoes"><button class="prim" id="btSalvarOpc">Save</button><button class="sec" id="btLimparPrevias">Clear read cache</button></div>
     </div>
+    <div class="cartao oculto" id="cartaoPool">
+      <h2>Multiple accounts (safer speed-up)</h2>
+      <p class="dica">Connect up to 20 Telegram accounts. Tele2Drive adds every account to your private channel and shares the uploads between them. Each account sends one part at a time, in turns, with the <b>Balanced</b> pace. Every account stays slow and safe, but together they upload faster.</p>
+      <p class="dica">The main account counts as one of the 20. Only add accounts that belong to you. Large files go as part files from different accounts, and still show as one file in File Explorer. While accounts send, a temporary copy stays in the cache folder and is deleted when the upload finishes. This mode always uses the Balanced pace, even if you selected another pace above.</p>
+      <label class="chave"><input type="checkbox" id="optPoolAtivo"> Use the account pool for uploads</label>
+      <p class="dica" id="poolResumo"></p>
+      <p class="dica" id="poolEstado"></p>
+      <div class="convs" id="poolContas"></div>
+      <h2>Add an account</h2>
+      <p class="dica">Enter the other account's phone number. Tele2Drive signs it in, adds it to the channel and gives it permission to post. You can remove an account at any time.</p>
+      <div class="linha pool-linha" id="poolBoxTel">
+        <label>Phone number (with country code)<input id="poolTel" placeholder="+1 555 000 0000" inputmode="tel" autocomplete="off"></label>
+        <button class="prim" id="btPoolCodigo">Send code</button>
+      </div>
+      <div class="linha pool-linha oculto" id="poolBoxCod">
+        <label>Code sent to <b id="poolTelEnviado"></b><input id="poolCod" inputmode="numeric" maxlength="8" placeholder="12345" autocomplete="off"></label>
+        <button class="prim" id="btPoolEntrar">Sign in</button>
+        <button class="sec" id="btPoolCancelar">Cancel</button>
+      </div>
+      <div class="linha pool-linha oculto" id="poolBoxSenha">
+        <label>Telegram two-step password<input id="poolSenha" type="password" autocomplete="off"></label>
+        <button class="prim" id="btPoolSenha">Confirm</button>
+        <button class="sec" id="btPoolCancelar2">Cancel</button>
+      </div>
+      <p class="dica oculto" id="poolAviso"></p>
+    </div>
     <div class="cartao">
       <h2>File encryption (optional)</h2>
       <p class="dica">Comes turned off. When you turn it on, every file you upload is <b>encrypted here on your computer</b> (AES-256) before going to Telegram. There it stays as a scrambled file with a random name: <b>nobody can open it</b>, not even Telegram itself, nor anyone who gets into your account. It only opens through Tele2Drive, with your account and your encryption password.</p>
