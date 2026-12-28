@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub fn winfsp_installed() -> bool {
     ["C:\\Program Files (x86)\\WinFsp\\bin\\winfsp-x64.dll", "C:\\Program Files\\WinFsp\\bin\\winfsp-x64.dll"]
@@ -98,6 +98,7 @@ pub fn limpar_cache_antigo(cache_dir: &Path, manter: Option<&str>) -> CleanCount
     r
 }
 
+#[derive(Clone)]
 pub struct RcInfo { pub url: String, pub auth: String }
 
 pub struct Mounter {
@@ -109,6 +110,8 @@ pub struct Mounter {
     pub rc: Mutex<Option<RcInfo>>,
     log: std::sync::Arc<dyn Fn(String) + Send + Sync>,
     pub on_unexpected_exit: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    // Serializes mount and unmount so two calls cannot spawn two rclone children.
+    op_lock: tokio::sync::Mutex<()>,
 }
 
 impl Mounter {
@@ -117,6 +120,7 @@ impl Mounter {
             rclone_path, cache_dir: Mutex::new(cache_dir), proc: Mutex::new(None),
             mode: Mutex::new(None), letter: Mutex::new(None), rc: Mutex::new(None),
             log: std::sync::Arc::from(log), on_unexpected_exit: Mutex::new(None),
+            op_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -133,65 +137,62 @@ impl Mounter {
     }
 
     pub async fn mount(&self, letter: char, port: u16, token: &str, label: &str, cache_gb: i64, com_cache: bool) -> Result<(String, char), String> {
-        let l = letter.to_ascii_uppercase();
-        if drive_exists(l) { return Err(format!("Drive {}: is already in use. Pick another one.", l)); }
-        if self.has_rclone() && winfsp_installed() {
-            self.mount_rclone(l, port, token, label, cache_gb, com_cache).await
-        } else {
-            if !winfsp_installed() { (self.log)("WinFsp not found — using the native Windows mode (50 MB limit per file).".into()); }
-            self.mount_netuse(l, port).await
+        let _guard = self.op_lock.lock().await;
+        if let Some(l) = self.current_letter() {
+            return Ok((self.current_mode().unwrap_or_else(|| "rclone".into()), l));
         }
+        let l = letter.to_ascii_uppercase();
+        if !self.has_rclone() || !winfsp_installed() {
+            let missing = if !self.has_rclone() { "bundled rclone.exe" } else { "WinFsp" };
+            return Err(format!(
+                "The drive needs WinFsp and the bundled rclone.exe to mount ({} is missing). Install WinFsp with the installer, then mount the drive again.",
+                missing
+            ));
+        }
+        if drive_exists(l) { return Err(format!("Drive {}: is already in use. Pick another one.", l)); }
+        self.mount_rclone(l, port, token, label, cache_gb, com_cache).await
     }
 
     async fn mount_rclone(&self, letter: char, port: u16, token: &str, label: &str, cache_gb: i64, com_cache: bool) -> Result<(String, char), String> {
         let cache_dir = self.cache_dir.lock().unwrap().clone();
         let tmp = cache_dir.join("tmp");
         let _ = fs::create_dir_all(&tmp);
-        let mut args: Vec<String> = vec![
-            "mount".into(), ":webdav:".into(), format!("{}:", letter),
-            format!("--webdav-url=http://127.0.0.1:{}/", port),
-            format!("--webdav-bearer-token={}", token),
-            "--webdav-vendor=other".into(),
-            format!("--temp-dir={}", tmp.display()),
-        ];
-        if com_cache {
-            args.extend(["--vfs-cache-mode=full".into(), format!("--vfs-cache-max-size={}G", if cache_gb > 0 { cache_gb } else { 10 }), "--vfs-cache-max-age=168h".into(), "--vfs-write-back=3s".into()]);
-        } else {
-            args.push("--vfs-cache-mode=off".into());
+        let empty_conf = self.empty_conf();
+        let rc_port = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).ok().map(|a| a.port());
+        let rc_pass = rand_hex(16);
+        let plan = planejar_rclone(letter, port, token, label, cache_gb, com_cache, rc_port, rc_port.map(|_| rc_pass.as_str()), &tmp, &cache_dir, &empty_conf);
+        (self.log)(format!("Mounting with rclone at {}: {}", letter, if com_cache { "(disk cache)" } else { "(write cache, reads direct)" }));
+        // Never overwrite a live child handle: that would orphan the old rclone process.
+        if let Some(mut old) = self.proc.lock().unwrap().take() {
+            let pid = old.id();
+            let _ = old.kill();
+            let _ = comando("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).output();
         }
-        args.extend([
-            "--vfs-read-chunk-size=16M".into(), "--vfs-read-chunk-size-limit=256M".into(), "--buffer-size=1M".into(),
-            "--dir-cache-time=10s".into(), "--poll-interval=0".into(), "--timeout=2h".into(), "--contimeout=30s".into(),
-            "--low-level-retries=20".into(), "--transfers=2".into(), format!("--cache-dir={}", cache_dir.display()),
-            format!("--volname={}", label), "-o".into(), "FileSystemName=Tele2Drive".into(), "--log-level=NOTICE".into(),
-            "--no-checksum".into(), format!("--config={}", self.empty_conf().display()),
-        ]);
-        if com_cache {
-            // find a free loopback port for the rclone remote control
-            let rc_port = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).unwrap_or(0);
-            if rc_port > 0 {
-                let pass = rand_hex(16);
-                args.extend(["--rc".into(), format!("--rc-addr=127.0.0.1:{}", rc_port), "--rc-user=tele2drive".into(), format!("--rc-pass={}", pass)]);
-                use base64::Engine;
-                let auth = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("tele2drive:{}", pass)));
-                *self.rc.lock().unwrap() = Some(RcInfo { url: format!("http://127.0.0.1:{}", rc_port), auth });
-            }
-        }
-        (self.log)(format!("Mounting with rclone at {}: {}", letter, if com_cache { "(with disk cache)" } else { "(direct upload, no disk cache)" }));
         let mut cmd = comando(&self.rclone_path);
-        cmd.args(&args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        cmd.args(&plan.args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
             .env("TMPDIR", &tmp).env("TEMP", &tmp).env("TMP", &tmp);
-        let mut child = cmd.spawn().map_err(|e| format!("rclone could not start: {}", e))?;
+        for (k, v) in &plan.env { cmd.env(k, v); }
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => { *self.rc.lock().unwrap() = None; return Err(format!("rclone could not start: {}", e)); }
+        };
+        if let Some(p) = rc_port {
+            use base64::Engine;
+            let auth = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("tele2drive:{}", rc_pass)));
+            *self.rc.lock().unwrap() = Some(RcInfo { url: format!("http://127.0.0.1:{}", p), auth });
+        } else {
+            *self.rc.lock().unwrap() = None;
+        }
         let log = self.log.clone();
-        // forward rclone output to the app log
+        // Forward every rclone line, including write/read errors. Never hide a failure just
+        // because it is noisy; the user needs to see if a copy failed.
         if let Some(out) = child.stdout.take() {
             let log = log.clone();
             std::thread::spawn(move || {
                 use std::io::BufRead;
                 for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
                     let s = line.trim().to_string();
-                    if s.is_empty() || s.contains("can't change size without --vfs-cache-mode") || s.contains("is recommended for this remote") || s.contains("symlinks not supported") || s.contains("have no hashes in common") { continue; }
-                    log(format!("[rclone] {}", s));
+                    if !s.is_empty() { log(format!("[rclone] {}", s)); }
                 }
             });
         }
@@ -201,8 +202,7 @@ impl Mounter {
                 use std::io::BufRead;
                 for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
                     let s = line.trim().to_string();
-                    if s.is_empty() { continue; }
-                    log(format!("[rclone] {}", s));
+                    if !s.is_empty() { log(format!("[rclone] {}", s)); }
                 }
             });
         }
@@ -225,31 +225,58 @@ impl Mounter {
             }
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
-        let _ = self.unmount().await;
+        let _ = self.unmount_inner().await;
         Err("Timed out waiting for the drive to appear.".into())
     }
 
-    async fn mount_netuse(&self, letter: char, port: u16) -> Result<(String, char), String> {
-        let _ = comando("sc").args(["start", "WebClient"]).output();
-        let out = comando("net").args(["use", &format!("{}:", letter), &format!("http://127.0.0.1:{}/", port), "/persistent:no"]).output();
-        match out {
-            Ok(o) if o.status.success() => { *self.mode.lock().unwrap() = Some("netuse".into()); *self.letter.lock().unwrap() = Some(letter); Ok(("netuse".into(), letter)) }
-            Ok(o) => Err(format!("Native mode failed (net use): {}\nInstall WinFsp (winfsp.dev) for full mode.", String::from_utf8_lossy(&o.stdout).trim())),
-            Err(e) => Err(format!("Native mode failed (net use): {}", e)),
-        }
+    pub async fn unmount(&self) -> Result<(), String> {
+        let _guard = self.op_lock.lock().await;
+        self.unmount_inner().await
     }
 
-    pub async fn unmount(&self) -> Result<(), String> {
-        let letter = self.current_letter();
-        let mode = self.current_mode();
-        if mode.as_deref() == Some("netuse") {
-            if let Some(l) = letter { let _ = comando("net").args(["use", &format!("{}:", l), "/delete", "/y"]).output(); }
+    async fn unmount_inner(&self) -> Result<(), String> {
+        let rc = self.rc.lock().unwrap().clone();
+        let mut queue_empty = rc.is_none();
+        let mut quit_ok = false;
+        if let Some(rc) = rc {
+            let (drenou, saiu) = tokio::task::spawn_blocking(move || drenar_e_sair(&rc, Duration::from_secs(10)))
+                .await.unwrap_or((false, false));
+            queue_empty = drenou;
+            quit_ok = saiu;
+            if !drenou {
+                (self.log)("Unmount: rclone upload queue still has pending files after 10 s; requesting a graceful stop.".into());
+            }
         }
-        let child = self.proc.lock().unwrap().take();
-        if let Some(mut ch) = child {
-            let pid = ch.id();
-            let _ = ch.kill();
-            let _ = comando("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).output();
+        let mut exited = false;
+        if quit_ok {
+            for _ in 0..50 {
+                {
+                    let mut p = self.proc.lock().unwrap();
+                    match p.as_mut() {
+                        Some(ch) => match ch.try_wait() {
+                            Ok(Some(_)) => { *p = None; exited = true; break; }
+                            _ => {}
+                        },
+                        None => { exited = true; break; }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        if !exited {
+            let child = self.proc.lock().unwrap().take();
+            if let Some(mut ch) = child {
+                let pid = ch.id();
+                if !queue_empty {
+                    (self.log)("Unmount: forcing rclone to stop could lose queued uploads.".into());
+                } else if quit_ok {
+                    (self.log)("Unmount: rclone did not quit in time; forcing stop.".into());
+                } else {
+                    (self.log)("Unmount: rclone remote control is unavailable; forcing stop.".into());
+                }
+                let _ = ch.kill();
+                let _ = comando("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).output();
+            }
         }
         *self.mode.lock().unwrap() = None;
         *self.letter.lock().unwrap() = None;
@@ -272,15 +299,11 @@ impl Mounter {
         saiu
     }
 
-    /// Uploads waiting in rclone's disk cache (cache mode only). Returns the queue objects.
+    /// Uploads waiting in rclone's cache. Returns the queue objects.
     pub fn fila_rclone(&self) -> Vec<serde_json::Value> {
-        let rc = { self.rc.lock().unwrap().as_ref().map(|r| (r.url.clone(), r.auth.clone())) };
-        let Some((url, auth)) = rc else { return Vec::new() };
-        let agent = ureq::AgentBuilder::new().timeout(Duration::from_millis(1500)).build();
-        let resp = agent.post(&format!("{}/vfs/queue", url)).set("Content-Type", "application/json").set("Authorization", &auth).send_string("{}");
-        let Ok(r) = resp else { return Vec::new() };
-        let Ok(txt) = r.into_string() else { return Vec::new() };
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) else { return Vec::new() };
+        let rc = self.rc.lock().unwrap().clone();
+        let Some(rc) = rc else { return Vec::new() };
+        let Ok(v) = rc_post(&rc, "vfs/queue", "{}", 1500) else { return Vec::new() };
         v.get("queue").and_then(|q| q.as_array()).map(|arr| arr.iter().map(|q| serde_json::json!({
             "name": q.get("name").and_then(|x| x.as_str()).unwrap_or(""),
             "size": q.get("size").and_then(|x| x.as_i64()).unwrap_or(0),
@@ -299,10 +322,85 @@ impl Mounter {
     }
 }
 
+struct RclonePlan { args: Vec<String>, env: Vec<(&'static str, String)> }
+
+#[allow(clippy::too_many_arguments)]
+fn planejar_rclone(letter: char, port: u16, token: &str, label: &str, cache_gb: i64, com_cache: bool,
+                   rc_port: Option<u16>, rc_pass: Option<&str>, tmp: &Path, cache_dir: &Path, empty_conf: &Path) -> RclonePlan {
+    let cap = if cache_gb > 0 { cache_gb } else { 10 };
+    // "full" keeps reads and writes on disk like before. The old "off" direct mode cannot handle
+    // Explorer overwrite/truncate/seek (rclone logs WriteFileHandle errors), so use "writes":
+    // writes are buffered locally for correctness while reads still stream directly.
+    let cache_mode = if com_cache { "full" } else { "writes" };
+    let mut args: Vec<String> = vec![
+        "mount".into(), ":webdav:".into(), format!("{}:", letter),
+        format!("--webdav-url=http://127.0.0.1:{}/", port),
+        "--webdav-vendor=other".into(),
+        format!("--temp-dir={}", tmp.display()),
+        format!("--vfs-cache-mode={}", cache_mode),
+        format!("--vfs-cache-max-size={}G", cap),
+        "--vfs-cache-max-age=168h".into(),
+        "--vfs-write-back=3s".into(),
+        "--vfs-read-chunk-size=16M".into(), "--vfs-read-chunk-size-limit=256M".into(), "--buffer-size=1M".into(),
+        "--dir-cache-time=10s".into(), "--poll-interval=0".into(), "--timeout=2h".into(), "--contimeout=30s".into(),
+        "--low-level-retries=20".into(), "--transfers=2".into(), format!("--cache-dir={}", cache_dir.display()),
+        format!("--volname={}", label), "-o".into(), "FileSystemName=Tele2Drive".into(), "--log-level=NOTICE".into(),
+        "--no-checksum".into(), format!("--config={}", empty_conf.display()),
+    ];
+    if let Some(p) = rc_port {
+        args.push("--rc".into());
+        args.push(format!("--rc-addr=127.0.0.1:{}", p));
+    }
+    // Secrets go through environment variables (rclone maps every flag to RCLONE_<FLAG>), never
+    // through argv where any local process could read them.
+    let mut env: Vec<(&'static str, String)> = vec![("RCLONE_WEBDAV_BEARER_TOKEN", token.to_string())];
+    if rc_port.is_some() {
+        if let Some(pass) = rc_pass {
+            env.push(("RCLONE_RC_USER", "tele2drive".into()));
+            env.push(("RCLONE_RC_PASS", pass.to_string()));
+        }
+    }
+    RclonePlan { args, env }
+}
+
+fn queue_pendente(v: &serde_json::Value) -> bool {
+    v.get("queue").and_then(|q| q.as_array()).map(|a| !a.is_empty()).unwrap_or(false)
+}
+
+fn rc_post(rc: &RcInfo, method: &str, body: &str, timeout_ms: u64) -> Result<serde_json::Value, String> {
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_millis(timeout_ms)).build();
+    let resp = agent.post(&format!("{}/{}", rc.url.trim_end_matches('/'), method))
+        .set("Content-Type", "application/json").set("Authorization", &rc.auth).send_string(body)
+        .map_err(|e| e.to_string())?;
+    let txt = resp.into_string().map_err(|e| e.to_string())?;
+    if txt.trim().is_empty() { return Ok(serde_json::json!({})); }
+    serde_json::from_str(&txt).map_err(|e| e.to_string())
+}
+
+/// Waits (bounded) until rclone's VFS upload queue is empty, then asks rclone to quit cleanly.
+/// Returns (queue became empty, quit request accepted).
+fn drenar_e_sair(rc: &RcInfo, espera: Duration) -> (bool, bool) {
+    let start = Instant::now();
+    let mut drenou = false;
+    let mut falhas = 0;
+    loop {
+        match rc_post(rc, "vfs/queue", "{}", 1500) {
+            Ok(v) if !queue_pendente(&v) => { drenou = true; break; }
+            Ok(_) => { falhas = 0; }
+            Err(_) => { falhas += 1; if falhas >= 3 { break; } }
+        }
+        if start.elapsed() >= espera { break; }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let saiu = rc_post(rc, "core/quit", "{}", 3000).is_ok();
+    (drenou, saiu)
+}
+
 // ---------- Start with Windows (per-user Run key, like src/autostart.js) ----------
 pub fn autostart_command() -> String {
     let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "tele2drive.exe".into());
-    format!("\"{}\" --oculto", exe)
+    // The Rust edition has no tray/hidden mode yet: start normally so Windows autostart is honest.
+    format!("\"{}\"", exe)
 }
 
 pub fn autostart_get() -> bool {
@@ -324,5 +422,103 @@ pub fn autostart_set(enabled: bool) -> bool {
     } else {
         let _ = comando("reg").args(["delete", key, "/v", "Tele2Drive", "/f"]).output();
         !autostart_get()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn rclone_args_keep_secrets_out_of_argv_and_use_write_cache() {
+        let tmp = Path::new("C:\\tmp");
+        let cache = Path::new("C:\\cache");
+        let conf = Path::new("C:\\cache\\empty.conf");
+        let p = planejar_rclone('T', 12345, "secret-token", "Tele2Drive", 10, false, Some(4321), Some("secret-pass"), tmp, cache, conf);
+        assert!(p.args.iter().any(|a| a == "--vfs-cache-mode=writes"));
+        assert!(p.args.iter().any(|a| a == "--rc"));
+        assert!(p.args.iter().all(|a| !a.contains("secret-token") && !a.contains("secret-pass")));
+        assert!(p.args.iter().all(|a| !a.contains("--webdav-bearer-token") && !a.contains("--rc-pass") && !a.contains("--rc-user")));
+        let env = |k: &str| p.env.iter().find(|(name, _)| *name == k).map(|(_, v)| v.as_str());
+        assert_eq!(env("RCLONE_WEBDAV_BEARER_TOKEN"), Some("secret-token"));
+        assert_eq!(env("RCLONE_RC_PASS"), Some("secret-pass"));
+        assert_eq!(env("RCLONE_RC_USER"), Some("tele2drive"));
+        let full = planejar_rclone('T', 1, "tok", "x", 0, true, None, None, tmp, cache, conf);
+        assert!(full.args.iter().any(|a| a == "--vfs-cache-mode=full"));
+        assert!(full.args.iter().any(|a| a == "--vfs-cache-max-size=10G"));
+        assert!(!full.args.iter().any(|a| a == "--rc"));
+    }
+
+    #[test]
+    fn queue_pending_detects_uploads() {
+        assert!(!queue_pendente(&serde_json::json!({ "queue": [] })));
+        assert!(queue_pendente(&serde_json::json!({ "queue": [{ "name": "a" }] })));
+        assert!(!queue_pendente(&serde_json::json!({})));
+    }
+
+    #[test]
+    fn drain_waits_for_empty_queue_and_quits_cleanly() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let hits2 = hits.clone();
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" || line == "\n" { break; }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                if len > 0 { let mut b = vec![0u8; len]; let _ = reader.read_exact(&mut b); }
+                let n = hits2.fetch_add(1, Ordering::SeqCst);
+                let body = if req_line.contains("/vfs/queue") {
+                    if n == 0 { r#"{"queue":[{"name":"a","size":1}]}"# } else { r#"{"queue":[]}"# }
+                } else { "{}" };
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+            }
+        });
+        let rc = RcInfo { url: format!("http://{}", addr), auth: "Basic test".into() };
+        let (drenou, saiu) = drenar_e_sair(&rc, Duration::from_secs(2));
+        assert!(drenou);
+        assert!(saiu);
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn autostart_command_has_no_hidden_flag() {
+        let c = autostart_command();
+        assert!(!c.contains("--oculto"));
+        assert!(c.starts_with('"'));
+    }
+
+    #[tokio::test]
+    async fn mounter_serializes_operations() {
+        let m = Mounter::new(PathBuf::from("missing-rclone.exe"), std::env::temp_dir(), Box::new(|_| {}));
+        let g = m.op_lock.lock().await;
+        assert!(m.op_lock.try_lock().is_err());
+        drop(g);
+        assert!(m.op_lock.try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn mount_fails_with_clear_requirement_instead_of_net_use() {
+        let dir = std::env::temp_dir().join(format!("t2d-mount-test-{}", rand_hex(6)));
+        let _ = fs::create_dir_all(&dir);
+        let m = Mounter::new(dir.join("missing-rclone.exe"), dir.clone(), Box::new(|_| {}));
+        let err = m.mount('Z', 1, "token", "x", 1, false).await.unwrap_err();
+        assert!(err.contains("rclone") || err.contains("WinFsp"));
+        assert!(m.current_letter().is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
