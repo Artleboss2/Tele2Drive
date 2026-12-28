@@ -497,7 +497,7 @@ impl WebDav {
         // Unknown size (chunked): buffer the body in a temp file first so Telegram gets exact part counts.
         let mut tmp_file: Option<std::path::PathBuf> = None;
         if total.is_none() {
-            let tf = self.ctx.data_dir.join("temp").join(format!("put-{}.bin", rand_hex(6)));
+            let tf = self.ctx.pasta_cache().join("temp").join(format!("put-{}.bin", rand_hex(6)));
             if let Some(d) = tf.parent() { let _ = std::fs::create_dir_all(d); }
             let mut f = match std::fs::File::create(&tf) { Ok(f) => f, Err(e) => return Err((500, e.to_string())) };
             use std::io::Write;
