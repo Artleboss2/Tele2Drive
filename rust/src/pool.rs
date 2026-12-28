@@ -2,7 +2,7 @@
 // channel. Every extra account signs in with its own session and is added to the channel as an
 // admin that can post. Uploads rotate between the accounts, and a large file is split into part
 // messages sent at the same time by different accounts. Each account uses its own Balanced pacer
-// and sends one message at a time, so every account stays slow and safe while copies finish
+// and uploads in small paced steps, so every account stays slow and safe while copies finish
 // faster. The main account is always part of the pool and counts toward the 20 account limit.
 use crate::engine::Engine;
 use crate::pacing::{FloodGate, Pacer};
@@ -77,7 +77,8 @@ pub fn planejar_partes(total: u64, workers: usize) -> Vec<u64> {
 }
 
 fn normaliza_telefone(p: &str) -> String {
-    let limpo: String = p.chars().filter(|c| !c.is_whitespace() && !matches!(c, '-' | '(' | ')' | '.')).collect();
+    let mut limpo: String = p.chars().filter(|c| !c.is_whitespace() && !matches!(c, '-' | '(' | ')' | '.')).collect();
+    if let Some(rest) = limpo.strip_prefix("00") { limpo = rest.to_string(); }
     if limpo.starts_with('+') { limpo } else { format!("+{}", limpo) }
 }
 
@@ -207,6 +208,12 @@ impl Engine {
                 for e in rd.flatten() {
                     if e.file_name().to_string_lossy().starts_with("put-") { let _ = std::fs::remove_file(e.path()); }
                 }
+            }
+        }
+        // Leftover partial session files from an interrupted "add account" step.
+        if let Ok(rd) = std::fs::read_dir(self.pool_dir()) {
+            for e in rd.flatten() {
+                if e.file_name().to_string_lossy().starts_with("pending-") { let _ = std::fs::remove_file(e.path()); }
             }
         }
         let antigos: Vec<Arc<PoolWorker>> = { let mut ws = self.pool_workers.lock().unwrap(); std::mem::take(&mut *ws) };
@@ -377,7 +384,7 @@ impl Engine {
                 self.pool_finalizar_login(l, me).await?;
                 Ok(json!({ "ok": true }))
             }
-            Ok(SignInStep::Password(p)) => { l.pw = Some(p); Err("WRONG_PASSWORD".into()) }
+            Ok(SignInStep::Password(p)) => { l.pw = Some(p); Err("Wrong two-step verification password.".into()) }
             Ok(_) => Err("Unexpected login step.".into()),
             Err(e) => {
                 // The old password token is no longer valid: fetch a fresh one so the user can retry.
@@ -488,33 +495,55 @@ impl Engine {
     pub async fn pool_remover(self: &Arc<Self>, id: &str) -> Result<Value, String> {
         let (enabled, mut contas) = self.pool_cfg();
         let Some(pos) = contas.iter().position(|c| c.id == id) else { return Err("Account not found in the pool.".into()); };
-        let meta = contas.remove(pos);
-        let worker = { let mut ws = self.pool_workers.lock().unwrap(); ws.iter().position(|w| w.id == id).map(|p| ws.remove(p)) };
+        let meta = contas[pos].clone();
+        let nome = if meta.name.is_empty() { meta.phone.clone() } else { meta.name.clone() };
+        let worker = { let ws = self.pool_workers.lock().unwrap(); ws.iter().find(|w| w.id == id).cloned() };
         let main_tg = self.tg_handle_block();
         let info = self.canal_info();
         let mut saiu = false;
-        if let (Some(w), Some(ch)) = (worker, info.clone()) {
+        let mut erro_canal: Option<String> = None;
+        if let (Some(w), Some(ch)) = (worker.as_ref(), info.as_ref()) {
             if let (Ok(channel_id), Ok(wh)) = (ch.id.parse::<i64>(), meta.channel_hash.parse::<i64>()) {
                 match telegram::sair_do_canal(&w.tg, channel_id, wh).await {
                     Ok(()) => saiu = true,
-                    Err(e) => self.log(&format!("Account pool: could not make {} leave the channel: {}", meta.name, telegram::traduz(&e))),
+                    Err(e) => {
+                        let m = telegram::traduz(&e);
+                        self.log(&format!("Account pool: could not make {} leave the channel: {}", nome, m));
+                        erro_canal = Some(m);
+                    }
                 }
             }
-            w.tg.client.disconnect();
         }
         if !saiu {
-            if let (Some(main), Some(ch)) = (main_tg, info) {
-                match telegram::remover_do_canal(&main, &ch, meta.user_id).await {
-                    Ok(true) => saiu = true,
-                    Ok(false) => {}
-                    Err(e) => self.log(&format!("Account pool: could not remove {} from the channel: {}", meta.name, telegram::traduz(&e))),
-                }
+            match (main_tg.as_ref(), info.as_ref()) {
+                (Some(main), Some(ch)) => match telegram::remover_do_canal(main, ch, meta.user_id).await {
+                    // true: removed by the owner; false: it is not in the channel anymore.
+                    Ok(_) => { saiu = true; erro_canal = None; }
+                    Err(e) => {
+                        let m = telegram::traduz(&e);
+                        self.log(&format!("Account pool: could not remove {} from the channel: {}", nome, m));
+                        erro_canal = Some(m);
+                    }
+                },
+                _ => { erro_canal = Some("the main account is not connected".into()); }
             }
         }
+        if !saiu {
+            // Keep the account and its session so the user can try again: deleting them now would
+            // leave an account with posting rights in the channel and no way to remove it here.
+            let msg = erro_canal.unwrap_or_else(|| "unknown error".into());
+            self.pool_errors.lock().unwrap().insert(id.to_string(), format!("Could not remove it from the channel: {}. Try again.", msg));
+            self.log(&format!("Account pool: {} stays in the pool: it could not be removed from the channel ({}).", nome, msg));
+            self.emit();
+            return Err(format!("Could not remove {} from the channel: {}. The account stays in the pool; try again.", nome, msg));
+        }
+        contas.remove(pos);
+        let removido = { let mut ws = self.pool_workers.lock().unwrap(); ws.iter().position(|w| w.id == id).map(|p| ws.remove(p)) };
+        if let Some(w) = removido { w.tg.client.disconnect(); }
         let _ = std::fs::remove_file(self.pool_session_path(id));
         self.pool_errors.lock().unwrap().remove(id);
         self.pool_cfg_gravar(enabled, &contas);
-        self.log(&format!("Account removed from the pool: {}{}.", if meta.name.is_empty() { id.to_string() } else { meta.name.clone() }, if saiu { " (also removed from the channel)" } else { "" }));
+        self.log(&format!("Account removed from the pool: {} (also removed from the channel).", nome));
         self.emit();
         Ok(self.pool_estado())
     }
