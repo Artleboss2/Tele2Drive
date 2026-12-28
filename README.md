@@ -321,6 +321,10 @@ drive's files itself, and a synchronous call freezes everything. Use `fs.promise
 - **The program never asks for your account password**, only the Telegram code or the two-step
   password if you have one.
 - **No telemetry**, no third-party server in the middle: your PC talks straight to Telegram.
+- **No secrets in Git:** tests build fake credentials at run time. Enable the local pre-commit
+  guard once with `git config core.hooksPath .githooks`; CI also runs `node build/check-secrets.js`
+  on every push. If a real token leaks, revoke it with the provider first; deleting it from the
+  code is not enough.
 - **Beta:** Tele2Drive is still being tested. Do not use it as the only place for important files.
   Telegram was not designed as a backup service either: keep a copy of anything irreplaceable in
   more than one place.
