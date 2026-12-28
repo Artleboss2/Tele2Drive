@@ -257,7 +257,7 @@ the exe, like the portable Electron build. Set `T2D_DATA_DIR` to use another dat
 
 It can reuse the `Tele2Drive-dados` folder of the Electron version: settings, the Telegram app key
 and the encryption key are read (Windows DPAPI / Electron `safeStorage` format). The login session
-has its own format, so sign in again once (QR code or phone code). Conversation sync,
+has its own DPAPI-encrypted format, so sign in again once (QR code or phone code). Conversation sync,
 folders-as-channels and the icon pre-loader are reduced in this version; the drive, encryption,
 humanized sending, index backup, mount and updates are ported.
 
@@ -312,8 +312,10 @@ drive's files itself, and a synchronous call freezes everything. Use `fs.promise
 
 - **Everyone uses their own account.** Channel, index and session stay on the machine and account
   of whoever is using it.
-- **Session encrypted by Windows** (DPAPI, through Electron's `safeStorage`), with a backup copy of
-  the config file. Lost the PC? End the session on your phone under Settings › Devices.
+- **Sessions encrypted by Windows** (DPAPI): `session.json`, the helper account sessions in
+  `accounts\`, and their backup copies are encrypted for your Windows user. Old plaintext
+  session files are converted on first load. Lost the PC? End the session on your phone under
+  Settings › Devices.
 - **Optional file encryption** with your own password: not even Telegram can open the contents.
 - **The program never asks for your account password**, only the Telegram code or the two-step
   password if you have one.
