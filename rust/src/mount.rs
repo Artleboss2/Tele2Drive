@@ -1,9 +1,9 @@
 // Mounts the local WebDAV server as a drive letter, like src/mount.js:
 // full mode = bundled rclone.exe + WinFsp; fallback = Windows WebClient (net use, 50 MB per file).
-use crate::util::rand_hex;
+use crate::util::{comando, rand_hex};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -178,14 +178,9 @@ impl Mounter {
             }
         }
         (self.log)(format!("Mounting with rclone at {}: {}", letter, if com_cache { "(with disk cache)" } else { "(direct upload, no disk cache)" }));
-        let mut cmd = Command::new(&self.rclone_path);
+        let mut cmd = comando(&self.rclone_path);
         cmd.args(&args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
             .env("TMPDIR", &tmp).env("TEMP", &tmp).env("TMP", &tmp);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-        }
         let mut child = cmd.spawn().map_err(|e| format!("rclone could not start: {}", e))?;
         let log = self.log.clone();
         // forward rclone output to the app log
@@ -235,8 +230,8 @@ impl Mounter {
     }
 
     async fn mount_netuse(&self, letter: char, port: u16) -> Result<(String, char), String> {
-        let _ = Command::new("sc").args(["start", "WebClient"]).output();
-        let out = Command::new("net").args(["use", &format!("{}:", letter), &format!("http://127.0.0.1:{}/", port), "/persistent:no"]).output();
+        let _ = comando("sc").args(["start", "WebClient"]).output();
+        let out = comando("net").args(["use", &format!("{}:", letter), &format!("http://127.0.0.1:{}/", port), "/persistent:no"]).output();
         match out {
             Ok(o) if o.status.success() => { *self.mode.lock().unwrap() = Some("netuse".into()); *self.letter.lock().unwrap() = Some(letter); Ok(("netuse".into(), letter)) }
             Ok(o) => Err(format!("Native mode failed (net use): {}\nInstall WinFsp (winfsp.dev) for full mode.", String::from_utf8_lossy(&o.stdout).trim())),
@@ -248,13 +243,13 @@ impl Mounter {
         let letter = self.current_letter();
         let mode = self.current_mode();
         if mode.as_deref() == Some("netuse") {
-            if let Some(l) = letter { let _ = Command::new("net").args(["use", &format!("{}:", l), "/delete", "/y"]).output(); }
+            if let Some(l) = letter { let _ = comando("net").args(["use", &format!("{}:", l), "/delete", "/y"]).output(); }
         }
         let child = self.proc.lock().unwrap().take();
         if let Some(mut ch) = child {
             let pid = ch.id();
             let _ = ch.kill();
-            let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).output();
+            let _ = comando("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).output();
         }
         *self.mode.lock().unwrap() = None;
         *self.letter.lock().unwrap() = None;
@@ -311,7 +306,7 @@ pub fn autostart_command() -> String {
 }
 
 pub fn autostart_get() -> bool {
-    let out = Command::new("reg").args(["query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run", "/v", "Tele2Drive"]).output();
+    let out = comando("reg").args(["query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run", "/v", "Tele2Drive"]).output();
     match out {
         Ok(o) if o.status.success() => {
             let txt = String::from_utf8_lossy(&o.stdout);
@@ -324,10 +319,10 @@ pub fn autostart_get() -> bool {
 pub fn autostart_set(enabled: bool) -> bool {
     let key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     if enabled {
-        let _ = Command::new("reg").args(["add", key, "/v", "Tele2Drive", "/t", "REG_SZ", "/d", &autostart_command(), "/f"]).output();
+        let _ = comando("reg").args(["add", key, "/v", "Tele2Drive", "/t", "REG_SZ", "/d", &autostart_command(), "/f"]).output();
         autostart_get()
     } else {
-        let _ = Command::new("reg").args(["delete", key, "/v", "Tele2Drive", "/f"]).output();
+        let _ = comando("reg").args(["delete", key, "/v", "Tele2Drive", "/f"]).output();
         !autostart_get()
     }
 }
