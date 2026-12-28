@@ -258,7 +258,7 @@ impl Engine {
         for w in antigos { w.tg.client.disconnect(); }
         // A login started before this sign-in no longer belongs to the active main session.
         let pend = self.pool_login.lock().await.take();
-        if let Some(l) = pend { l.tg.client.disconnect(); let _ = std::fs::remove_file(&l.tmp_file); }
+        if let Some(l) = pend { l.tg.client.disconnect(); telegram::apagar_sessao(&l.tmp_file); }
         *self.pool_login_ui.lock().unwrap() = Value::Null;
         self.pool_errors.lock().unwrap().clear();
         let (_, contas) = self.pool_cfg();
@@ -505,9 +505,7 @@ impl Engine {
     }
 
     fn pool_apagar_sessao(&self, dest: &std::path::Path) {
-        let _ = std::fs::remove_file(dest);
-        let _ = std::fs::remove_file(dest.with_extension("json.bak"));
-        let _ = std::fs::remove_file(dest.with_extension("json.tmp"));
+        telegram::apagar_sessao(dest);
     }
 
     /// Next free "Tele2Drive helper N" number, so helpers keep counting after recovery or removal.
@@ -694,10 +692,13 @@ impl Engine {
         let _ = std::fs::create_dir_all(self.pool_dir());
         let tmp = self.pool_dir().join(format!("pending-{}.json", rand_hex(6)));
         let sess = telegram::FileSession::load(tmp.clone());
-        let tg = telegram::connect(sess, api_id, api_hash).await?;
+        let tg = match telegram::connect(sess, api_id, api_hash).await {
+            Ok(t) => t,
+            Err(e) => { telegram::apagar_sessao(&tmp); return Err(e); }
+        };
         let tok = match telegram::pedir_codigo(&tg, &phone).await {
             Ok(t) => t,
-            Err(e) => { tg.client.disconnect(); let _ = std::fs::remove_file(&tmp); return Err(e); }
+            Err(e) => { tg.client.disconnect(); telegram::apagar_sessao(&tmp); return Err(e); }
         };
         *self.pool_login.lock().await = Some(PoolLogin { tg, tmp_file: tmp, phone: phone.clone(), token: Some(tok), pw: None });
         *self.pool_login_ui.lock().unwrap() = json!({ "etapa": "codigo", "phone": phone });
@@ -732,7 +733,7 @@ impl Engine {
                 if e == "Wrong code." {
                     l.token = Some(tok);
                 } else {
-                    if let Some(l) = g.take() { l.tg.client.disconnect(); let _ = std::fs::remove_file(&l.tmp_file); }
+                    if let Some(l) = g.take() { l.tg.client.disconnect(); telegram::apagar_sessao(&l.tmp_file); }
                     *self.pool_login_ui.lock().unwrap() = Value::Null;
                     drop(g);
                     self.emit();
@@ -769,7 +770,7 @@ impl Engine {
         let l = self.pool_login.lock().await.take();
         if let Some(l) = l {
             l.tg.client.disconnect();
-            let _ = std::fs::remove_file(&l.tmp_file);
+            telegram::apagar_sessao(&l.tmp_file);
         }
         let tinha = self.pool_login_ui.lock().unwrap().is_object();
         *self.pool_login_ui.lock().unwrap() = Value::Null;
@@ -782,7 +783,7 @@ impl Engine {
         let tmp = login.tmp_file.clone();
         let id = me.id.to_string();
         let falha = |e: String| -> String {
-            let _ = std::fs::remove_file(&tmp);
+            telegram::apagar_sessao(&tmp);
             *self.pool_login_ui.lock().unwrap() = Value::Null;
             let msg = telegram::traduz(&e);
             self.log(&format!("Account pool: could not add the account: {}", msg));
@@ -809,7 +810,9 @@ impl Engine {
         if let Err(e) = std::fs::rename(&tmp, &dest) {
             return Err(falha(format!("Could not save the account session: {}", e)));
         }
-        let Some((api_id, api_hash)) = self.api_key() else { let _ = std::fs::remove_file(&dest); return Err(falha("No Telegram app key.".into())); };
+        // The pending file was moved to its final name; drop its leftover .bak/.tmp copies.
+        telegram::apagar_sessao(&tmp);
+        let Some((api_id, api_hash)) = self.api_key() else { self.pool_apagar_sessao(&dest); return Err(falha("No Telegram app key.".into())); };
         let res: Result<PoolAccount, String> = async {
             let sess = telegram::FileSession::load(dest.clone());
             let w_tg = match telegram::connect(sess, api_id, api_hash).await {
@@ -852,7 +855,7 @@ impl Engine {
                 Ok(())
             }
             Err(e) => {
-                let _ = std::fs::remove_file(&dest);
+                self.pool_apagar_sessao(&dest);
                 let msg = telegram::traduz(&e);
                 if antigo.is_some() {
                     self.pool_errors.lock().unwrap().insert(id.clone(), msg.clone());
