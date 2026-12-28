@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
+use std::time::Duration;
 
 pub fn winfsp_installed() -> bool {
     ["C:\\Program Files (x86)\\WinFsp\\bin\\winfsp-x64.dll", "C:\\Program Files\\WinFsp\\bin\\winfsp-x64.dll"]
@@ -261,11 +262,27 @@ impl Mounter {
         Ok(())
     }
 
+    /// True when rclone exited on its own (crash or killed outside the app). Clears the mount state.
+    pub fn checar_saida(&self) -> bool {
+        if self.current_mode().as_deref() != Some("rclone") { return false; }
+        let mut p = self.proc.lock().unwrap();
+        let saiu = match p.as_mut() { Some(ch) => matches!(ch.try_wait(), Ok(Some(_))), None => true };
+        if saiu {
+            *p = None;
+            drop(p);
+            *self.mode.lock().unwrap() = None;
+            *self.letter.lock().unwrap() = None;
+            *self.rc.lock().unwrap() = None;
+        }
+        saiu
+    }
+
     /// Uploads waiting in rclone's disk cache (cache mode only). Returns the queue objects.
     pub fn fila_rclone(&self) -> Vec<serde_json::Value> {
         let rc = { self.rc.lock().unwrap().as_ref().map(|r| (r.url.clone(), r.auth.clone())) };
         let Some((url, auth)) = rc else { return Vec::new() };
-        let resp = ureq::post(&format!("{}/vfs/queue", url)).set("Content-Type", "application/json").set("Authorization", &auth).send_string("{}");
+        let agent = ureq::AgentBuilder::new().timeout(Duration::from_millis(1500)).build();
+        let resp = agent.post(&format!("{}/vfs/queue", url)).set("Content-Type", "application/json").set("Authorization", &auth).send_string("{}");
         let Ok(r) = resp else { return Vec::new() };
         let Ok(txt) = r.into_string() else { return Vec::new() };
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) else { return Vec::new() };
