@@ -49,7 +49,7 @@ const checks = {
   'activity uses progress element': js.includes('<progress class="barra-prog"') && css.includes('.barra-prog'),
   'sync progress uses engine fields': !/p\.vistos|p\.novos/.test(js) && /p\.feito/.test(js) && /p\.total/.test(js),
   'IPC calls have timeout and catch': /IPC_TIMEOUTS/.test(js) && /chamarApi\(/.test(js) && /setTimeout\(/.test(js) && /catch \(e\)/.test(js),
-  'version badges current': /id="versaoApp">v0\.15\.0</.test(html) && /version-0\.15\.0/.test(readme),
+  'version badges current': /id="versaoApp">v0\.15\.1</.test(html) && /version-0\.15\.1/.test(readme),
   'docs match close and update behavior': /Closing the window/.test(readme) && /unmounts the drive/.test(readme) && /once an hour/.test(readme) && !/System tray:\*\*/.test(readme),
   'no tray promise in autostart label': !/minimized to the tray/.test(html),
   'import extra space documented': /use extra space/.test(readme) && /use extra space/.test(html),
