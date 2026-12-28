@@ -27,6 +27,9 @@ jobs:
       - name: Secret scan
         run: node build/check-secrets.js
 
+      - name: Secret scanner self-test
+        run: node build/check-secrets.js --self-test
+
       - name: Rust check
         working-directory: rust
         run: cargo check --release --locked
