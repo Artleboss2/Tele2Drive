@@ -603,7 +603,7 @@ pub fn tag_de_chat(chat: &Option<Chat>) -> Option<PeerRef> {
 
 // ---------- Downloading ----------
 /// Reads 1 MB starting at `offset` (multiple of CHUNK) of a part message.
-pub async fn ler_trecho(tg: &TgClient, default_peer: &PeerRef, part: &Part) -> Result<Vec<u8>, String> {
+pub async fn ler_trecho(tg: &TgClient, default_peer: &PeerRef, part: &Part, offset: u64) -> Result<Vec<u8>, String> {
     let peer = match &part.chat {
         Some(c) => peer_ref_de_chat(c).ok_or("Unknown chat for this part")?,
         None => *default_peer,
@@ -612,14 +612,10 @@ pub async fn ler_trecho(tg: &TgClient, default_peer: &PeerRef, part: &Part) -> R
     let Some(Some(msg)) = msgs.into_iter().next() else { return Err("ENOENT: message not found".into()); };
     let Some(media) = msg.media() else { return Err("ENOENT: message has no file (was it deleted?)".into()); };
     if !matches!(media, Media::Document(_) | Media::Photo(_)) { return Err("ENOENT: unsupported media".into()); }
-    let mut it = tg.client.iter_download(&media).chunk_size(512 * 1024);
+    // 512 KB chunks are the unit of a range request: skip the chunks before `offset`.
+    let skip = (offset / (512 * 1024)) as i32;
+    let mut it = tg.client.iter_download(&media).chunk_size(512 * 1024).skip_chunks(skip);
     let mut out: Vec<u8> = Vec::with_capacity(CHUNK as usize);
-    let mut want = match &media {
-        Media::Document(d) => d.size().unwrap_or(0) as i64,
-        _ => 0,
-    };
-    if want <= 0 { want = part.size; }
-    let _ = want;
     let mut got = 0usize;
     while got < CHUNK as usize {
         match it.next().await {
@@ -660,25 +656,34 @@ pub async fn backup_index(tg: &TgClient, peer: PeerRef, json: &[u8], rev: i64, p
 
 /// Finds the latest index backup in the channel (message id + bytes if newer than `conhecido`).
 pub async fn buscar_indice(tg: &TgClient, peer: PeerRef, conhecido: Option<i64>) -> Result<Option<(i64, Option<Vec<u8>>)>, String> {
+    let mut best: Option<(i32, Media)> = None;
+    // Recent channel timeline first (newest first): no server-side search indexing lag after upload.
     let mut it = tg.client.iter_messages(peer).limit(30);
-    let mut best: Option<(i32, Option<Media>)> = None;
     while let Some(m) = it.next().await.map_err(|e| e.to_string())? {
         if let Some(Media::Document(d)) = m.media() {
             if d.name() == Some(INDEX_FILE_NAME) {
-                best = Some((m.id(), Some(Media::Document(d))));
+                best = Some((m.id(), Media::Document(d)));
                 break;
+            }
+        }
+    }
+    // Older index message (after many uploads): ask Telegram to search the file name.
+    if best.is_none() {
+        let mut sit = tg.client.search_messages(peer).query(INDEX_FILE_NAME).limit(30);
+        while let Some(m) = sit.next().await.map_err(|e| e.to_string())? {
+            if let Some(Media::Document(d)) = m.media() {
+                if d.name() == Some(INDEX_FILE_NAME) && best.as_ref().map(|(id, _)| m.id() > *id).unwrap_or(true) {
+                    best = Some((m.id(), Media::Document(d)));
+                }
             }
         }
     }
     let Some((msg_id, media)) = best else { return Ok(None) };
     if let Some(k) = conhecido { if msg_id as i64 <= k { return Ok(Some((msg_id as i64, None))); } }
-    if let Some(media) = media {
-        let mut dit = tg.client.iter_download(&media).chunk_size(512 * 1024);
-        let mut out = Vec::new();
-        while let Some(b) = dit.next().await.map_err(|e| e.to_string())? { out.extend_from_slice(&b); }
-        return Ok(Some((msg_id as i64, Some(out))));
-    }
-    Ok(Some((msg_id as i64, None)))
+    let mut dit = tg.client.iter_download(&media).chunk_size(512 * 1024);
+    let mut out = Vec::new();
+    while let Some(b) = dit.next().await.map_err(|e| e.to_string())? { out.extend_from_slice(&b); }
+    Ok(Some((msg_id as i64, Some(out))))
 }
 
 pub async fn apagar_mensagens(tg: &TgClient, peer: PeerRef, ids: &[i64]) -> Result<(), String> {
