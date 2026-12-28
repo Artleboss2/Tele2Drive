@@ -11,6 +11,9 @@ const { computeCheck } = require('telegram/Password');
 const { Previas } = require('./previas');
 const { aplicarCTR, novoCifrador } = require('./cifra');
 const crypto = require('crypto');
+const { FloodWaitGate } = require('./flood-wait');
+const { HumanizedPacer } = require('./humanize');
+const APP_VERSION = require('../package.json').version;
 
 const CHANNEL_TITLE = 'Tele2Drive';
 const CHANNEL_MARK = '#teledisco-v1';
@@ -20,6 +23,18 @@ const PARALLEL = 4;
 const UP_PARTE = 512 * 1024;            // tamanho de cada pedaço enviado (máximo do Telegram)
 const UP_GRANDE = 10 * 1024 * 1024;     // acima disso o Telegram exige o envio "grande"
 const UP_PARALELO = 6;                  // pedaços enviados ao mesmo tempo
+const PART_TIMEOUT_MS = 90 * 1000;      // sem resposta para um pedaço de 512 KB: tenta de novo (o GramJS não tem timeout)
+const SEND_TIMEOUT_MS = 120 * 1000;     // sem resposta para a mensagem do arquivo
+const READ_TIMEOUT_MS = 60 * 1000;      // sem resposta para um trecho baixado
+
+/** Rejeita quando o Telegram não responde a tempo; o GramJS sozinho espera para sempre. */
+function withTimeout(promise, ms, label) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(Object.assign(new Error(`${label} timed out after ${Math.round(ms / 1000)} s`), { code: 'ETIMEDOUT' })), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
 
 /** Onde ficam os recursos (ícones) de um .exe/.dll: lê o cabeçalho PE do 1º trecho. */
 function regiaoIconesPE(buf) {
@@ -42,15 +57,18 @@ function regiaoIconesPE(buf) {
 }
 
 class TelegramStorage {
-  constructor({ apiId, apiHash, session, log, cacheDir }) {
+  constructor({ apiId, apiHash, session, log, cacheDir, humanizar }) {
     this.apiId = Number(apiId);
     this.apiHash = String(apiHash);
     this.log = log || (() => {});
+    this.floodWait = new FloodWaitGate({ log: this.log });
+    // Desligado quando não pedido (testes e chamadas antigas mantêm o envio em paralelo normal).
+    this.human = new HumanizedPacer({ enabled: !!(humanizar && humanizar.enabled), level: humanizar && humanizar.level, log: this.log });
     this.client = new TelegramClient(new StringSession(session || ''), this.apiId, this.apiHash, {
       connectionRetries: 10,
       autoReconnect: true,
       deviceModel: 'Tele2Drive',
-      appVersion: '0.11.1',
+      appVersion: APP_VERSION,
       systemVersion: 'Windows',
     });
     this.client.setLogLevel('error');
@@ -64,6 +82,9 @@ class TelegramStorage {
     this._regioes = new Map(); // chave -> Set(offsets) de ícones de .exe
     this.chave = null; // chave-mestra da criptografia (Opções), quando ligada/desbloqueada
   }
+
+  /** Aplica as novas opções de envio humanizado aos próximos pedaços e mensagens. */
+  setHumanizar({ enabled, level } = {}) { return this.human.configure({ enabled, level }); }
 
   sessionString() { return this.client.session.save(); }
 
@@ -204,13 +225,14 @@ class TelegramStorage {
   async uploadFile(localPath, displayName, caption, onProgress, ref) {
     const size = fs.statSync(localPath).size;
     const file = new CustomFile(displayName || path.basename(localPath), size, localPath);
-    const msg = await this.client.sendFile(ref ? this._peerDe(ref) : this.peer, {
+    await this.human.paceMessage();
+    const msg = await this.floodWait.run('messages.SendMedia', () => withTimeout(this.client.sendFile(ref ? this._peerDe(ref) : this.peer, {
       file,
       caption: (caption || '').slice(0, 1000),
       forceDocument: true,
       workers: 8,
       progressCallback: onProgress ? (p) => onProgress(Number(p)) : undefined,
-    });
+    }), SEND_TIMEOUT_MS, 'messages.SendMedia'));
     this._msgCache.set((ref ? `${ref.type}${ref.id || ''}` : 'tdc') + ':' + msg.id, { msg, at: Date.now() });
     return { msgId: msg.id, size };
   }
@@ -233,18 +255,23 @@ class TelegramStorage {
       const p = (async () => {
         for (let t = 0; ; t++) {
           if (cancelado) throw new Error('Upload cancelled');
-          let sender;
           try {
-            sender = await tg.client.getSender(tg.client.session.dcId);
-            await sender.send(grande
-              ? new Api.upload.SaveBigFilePart({ fileId, filePart: i, fileTotalParts: total, bytes })
-              : new Api.upload.SaveFilePart({ fileId, filePart: i, bytes }));
+            // Envio humanizado: espera a vez e mantém um intervalo aleatório entre pedaços,
+            // valendo para todos os envios em andamento.
+            await tg.human.pacePart(() => cancelado);
+            await tg.floodWait.run('upload.SaveFilePart', async () => {
+              const sender = await tg.client.getSender(tg.client.session.dcId);
+              return withTimeout(sender.send(grande
+                ? new Api.upload.SaveBigFilePart({ fileId, filePart: i, fileTotalParts: total, bytes })
+                : new Api.upload.SaveFilePart({ fileId, filePart: i, bytes })), PART_TIMEOUT_MS, 'upload.SaveFilePart');
+            }, { isCancelled: () => cancelado, throttle: false });
             enviado += bytes.length;
             if (onProgress) onProgress(enviado);
             return;
           } catch (e) {
-            if (e.seconds) { await new Promise((r) => setTimeout(r, Math.min(e.seconds, 60) * 1000)); continue; }
-            if (t < 8) { await new Promise((r) => setTimeout(r, 1000 * (t + 1))); continue; }
+            if (e && (e.cancelled || e.floodWaitLimit)) throw e;
+            // Resposta perdida ou queda curta de rede: reenviar o mesmo pedaço é seguro.
+            if (t < 10) { await new Promise((r) => setTimeout(r, Math.min(1000 * (t + 1), 15000))); continue; }
             throw e;
           }
         }
@@ -273,7 +300,7 @@ class TelegramStorage {
         return pendTam > UP_PARTE; // sem tamanho: o último pedaço fica para concluir()
       };
       while (pronto()) {
-        while (voando.size >= UP_PARALELO) await Promise.race(voando).catch(() => {});
+        while (voando.size >= tg.human.parallel) await Promise.race(voando).catch(() => {});
         if (erro) throw erro;
         mandar(idx++, juntar(Math.min(UP_PARTE, pendTam)), totalConhecido);
       }
@@ -303,10 +330,11 @@ class TelegramStorage {
         if (!recebido) throw new Error('Empty files are not sent to Telegram');
         const arq = grande ? new Api.InputFileBig({ id: fileId, parts: partes, name: nome }) : new Api.InputFile({ id: fileId, parts: partes, name: nome, md5Checksum: '' });
         const ref2 = ref || null;
-        const msg = await tg.client.sendFile(ref2 ? tg._peerDe(ref2) : tg.peer, {
+        await tg.human.paceMessage(() => cancelado);
+        const msg = await tg.floodWait.run('messages.SendMedia', () => withTimeout(tg.client.sendFile(ref2 ? tg._peerDe(ref2) : tg.peer, {
           file: arq, caption: (caption || '').slice(0, 1000), forceDocument: true,
           attributes: [new Api.DocumentAttributeFilename({ fileName: nome })],
-        });
+        }), SEND_TIMEOUT_MS, 'messages.SendMedia'), { isCancelled: () => cancelado });
         tg._msgCache.set((ref2 ? `${ref2.type}${ref2.id || ''}` : 'tdc') + ':' + msg.id, { msg, at: Date.now() });
         return cif ? { msgId: msg.id, size: recebido, cx: cif.iv } : { msgId: msg.id, size: recebido };
       },
@@ -329,35 +357,35 @@ class TelegramStorage {
     const pre = ref ? `channel${ref.id}` : 'tdc';
     for (let i = 0; i < list.length; i += 100) {
       const slice = list.slice(i, i + 100);
-      await this.client.invoke(new Api.channels.DeleteMessages({ channel: canal, id: slice }));
+      await this.floodWait.run('channels.DeleteMessages', () => this.client.invoke(new Api.channels.DeleteMessages({ channel: canal, id: slice })));
       slice.forEach((id) => this._msgCache.delete(pre + ':' + id));
     }
   }
 
   // ---------- Pastas = canais privados ----------
   async criarCanal(titulo) {
-    const res = await this.client.invoke(new Api.channels.CreateChannel({
+    const res = await this.floodWait.run('channels.CreateChannel', () => this.client.invoke(new Api.channels.CreateChannel({
       title: String(titulo).slice(0, 128),
       about: 'Tele2Drive folder. Whatever you send here shows up in the folder on your computer. #teledisco-pasta',
       broadcast: true,
-    }));
+    })));
     const ch = res.chats.find((c) => c instanceof Api.Channel);
     return { type: 'channel', id: ch.id.toString(), hash: ch.accessHash.toString() };
   }
 
   async renomearCanal(ref, titulo) {
-    await this.client.invoke(new Api.channels.EditTitle({ channel: new Api.InputChannel({ channelId: bigInt(ref.id), accessHash: bigInt(ref.hash || 0) }), title: String(titulo).slice(0, 128) }));
+    await this.floodWait.run('channels.EditTitle', () => this.client.invoke(new Api.channels.EditTitle({ channel: new Api.InputChannel({ channelId: bigInt(ref.id), accessHash: bigInt(ref.hash || 0) }), title: String(titulo).slice(0, 128) })));
   }
 
   /** Encaminha mensagens (sem reenviar o arquivo). Retorna os novos ids na mesma ordem. */
   async encaminhar(deRef, ids, paraRef) {
-    const r = await this.client.forwardMessages(this._peerDe(paraRef), { messages: ids, fromPeer: deRef ? this._peerDe(deRef) : this.peer, dropAuthor: true, silent: true });
+    const r = await this.floodWait.run('messages.ForwardMessages', () => this.client.forwardMessages(this._peerDe(paraRef), { messages: ids, fromPeer: deRef ? this._peerDe(deRef) : this.peer, dropAuthor: true, silent: true }));
     return ids.map((_, i) => (r[i] && r[i].id) || null);
   }
 
   /** Para cada id, true se a mensagem ainda existe com arquivo. */
   async mensagensExistem(ref, ids) {
-    const msgs = await this.client.getMessages(this._peerDe(ref), { ids });
+    const msgs = await this.floodWait.run('messages.GetMessages', () => this.client.getMessages(this._peerDe(ref), { ids }));
     return ids.map((_, i) => !!(msgs[i] && msgs[i].media && !(msgs[i] instanceof Api.MessageEmpty)));
   }
 
@@ -437,20 +465,20 @@ class TelegramStorage {
         const { dcId: dcDoc, loc } = this._localizacao(msg, part);
         const dcId = state.dcId || dcDoc;
         const sender = await this.client.getSender(dcId);
-        const r = await this.client.invokeWithSender(new Api.upload.GetFile({
+        const r = await this.floodWait.run('upload.GetFile', () => withTimeout(this.client.invokeWithSender(new Api.upload.GetFile({
           location: loc,
           offset: bigInt(offset),
           limit: CHUNK,
           precise: false,
           cdnSupported: false,
-        }), sender);
+        }), sender), READ_TIMEOUT_MS, 'upload.GetFile'));
         return Buffer.from(r.bytes);
       } catch (e) {
+        if (e && (e.floodWaitLimit || e.cancelled)) throw e;
         const m = e.errorMessage || '';
         if (e.code === 'ENOENT') throw e;
         if (m.startsWith('FILE_REFERENCE')) { state.refRefresh = true; continue; }
         if (e.newDc || m.startsWith('FILE_MIGRATE')) { state.dcId = e.newDc; continue; }
-        if (e.seconds) { await new Promise((r) => setTimeout(r, Math.min(e.seconds, 30) * 1000)); continue; }
         if (attempt < 4) { await new Promise((r) => setTimeout(r, 500 * (attempt + 1))); continue; }
         throw e;
       }
@@ -643,11 +671,11 @@ class TelegramStorage {
       return best;
     };
     // Read recent channel timeline first (avoids Telegram server-side search indexing lag after upload)
-    let best = achar(await this.client.getMessages(this.peer, { limit: 30 }));
-    if (!best) best = achar(await this.client.getMessages(this.peer, { limit: 30, search: INDEX_FILE_NAME }));
+    let best = achar(await this.floodWait.run('messages.GetHistory', () => this.client.getMessages(this.peer, { limit: 30 })));
+    if (!best) best = achar(await this.floodWait.run('messages.Search', () => this.client.getMessages(this.peer, { limit: 30, search: INDEX_FILE_NAME })));
     if (!best) return null;
     if (conhecido && best.id <= conhecido) return { msgId: best.id, igual: true };
-    const buf = await this.client.downloadMedia(best, {});
+    const buf = await this.floodWait.run('upload.GetFile(index)', () => withTimeout(this.client.downloadMedia(best, {}), SEND_TIMEOUT_MS, 'upload.GetFile(index)'));
     const data = JSON.parse(Buffer.from(buf).toString('utf8'));
     return { msgId: best.id, data };
   }
