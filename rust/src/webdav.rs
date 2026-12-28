@@ -2,6 +2,7 @@
 // from src/webdav.js. rclone (with WinFsp) mounts this server as a Windows drive letter.
 use crate::engine::Engine;
 use crate::index::{Chat, Node, Part};
+use crate::pool::{PoolWorker, POOL_MIN_TOTAL};
 use crate::util::{base_of, esc_xml, href_of, http_date, iso_date, now_ms, parent_of, pct_decode, rand_hex};
 use serde_json::json;
 use std::collections::HashMap;
@@ -523,8 +524,68 @@ impl WebDav {
         let mut no_envio: usize = 0;
         let mut enviado_total: i64 = 0;
         let mut idx = 0usize;
+        let pool_workers: Vec<Arc<PoolWorker>> = if ref_chat.is_none() { self.ctx.pool_ativas() } else { Vec::new() };
+        let mut pool_paralelo = pool_workers.len() >= 2 && total_size > POOL_MIN_TOTAL;
+        if pool_paralelo && tmp_file.is_none() {
+            // The pool needs a temporary copy of the file in the cache folder: skip the parallel
+            // path when that folder does not have room for it (the normal streaming path is used).
+            let dir = self.ctx.pasta_cache().join("temp");
+            let _ = std::fs::create_dir_all(&dir);
+            let precisa = total_size.max(0) as u64 + 256 * 1024 * 1024;
+            if let Some(livre) = crate::util::espaco_livre(&dir) {
+                if livre < precisa {
+                    pool_paralelo = false;
+                    self.ctx.log("Account pool: not enough free space in the cache folder for the temporary copy; sending with one account.");
+                }
+            }
+        }
+        let mut usado_pool = false;
+        let mut forcar_main = false;
 
         let resultado: Result<i64, String> = async {
+            if pool_paralelo {
+                // Account pool: keep the body on a temporary file, then let several accounts send
+                // slices of it at the same time (each slice is one message and one index part).
+                if tmp_file.is_none() {
+                    let tf = self.ctx.pasta_cache().join("temp").join(format!("put-{}.bin", rand_hex(6)));
+                    if let Some(d) = tf.parent() { let _ = std::fs::create_dir_all(d); }
+                    let mut f = match std::fs::File::create(&tf) { Ok(f) => f, Err(e) => return Err(e.to_string()) };
+                    use std::io::Write;
+                    let mut escrito = 0i64;
+                    loop {
+                        if cancel.load(Ordering::SeqCst) { drop(f); let _ = std::fs::remove_file(&tf); return Err("Upload cancelled".into()); }
+                        let chunk = match req.body_chunk().await {
+                            Ok(Some(c)) => c,
+                            Ok(None) => break,
+                            Err(e) => { drop(f); let _ = std::fs::remove_file(&tf); return Err(e); }
+                        };
+                        if let Err(e) = f.write_all(&chunk) { drop(f); let _ = std::fs::remove_file(&tf); return Err(e.to_string()); }
+                        escrito += chunk.len() as i64;
+                        if escrito > total_size { break; }
+                    }
+                    drop(f);
+                    tmp_file = Some(tf);
+                }
+                let tf = tmp_file.clone().unwrap();
+                match self.enviar_pool(&p, &name, total_size, key, &tf, &pool_workers, &act, &cancel).await {
+                    Ok(v) => {
+                        parts = v;
+                        let recebido: i64 = parts.iter().map(|x| x.size).sum();
+                        if let Some(tf) = &tmp_file { let _ = std::fs::remove_file(tf); }
+                        if recebido != total_size { return Err(format!("Incomplete upload ({} of {} bytes)", recebido, total_size)); }
+                        usado_pool = true;
+                        return Ok(recebido);
+                    }
+                    Err(e) => {
+                        if cancel.load(Ordering::SeqCst) || e.contains("cancelled") {
+                            if let Some(tf) = &tmp_file { let _ = std::fs::remove_file(tf); }
+                            return Err(e);
+                        }
+                        self.ctx.log(&format!("Account pool upload failed for {} ({}); sending it with the main account...", p, e));
+                        forcar_main = true;
+                    }
+                }
+            }
             // Reads from either the socket or the temp file, in pieces.
             let mut tmp_reader: Option<std::fs::File> = None;
             if let Some(tf) = &tmp_file { tmp_reader = Some(std::fs::File::open(tf).map_err(|e| e.to_string())?); }
@@ -548,10 +609,13 @@ impl WebDav {
                         let multi = n_partes > 1;
                         let nome_tg = if key.is_some() { format!("{}.tdc", rand_hex(8)) }
                             else if multi { format!("{}.parte{:03}", name, i + 1) } else { name.clone() };
-                        let act2 = act.clone();
-                        let env = self.ctx.tg_novo_envio(nome_tg, tam, ref_chat.clone(), key, cancel.clone(), Box::new(move |n| {
-                            *act2.done.lock().unwrap() = enviado_antes + n;
-                        })).map_err(|e| e)?;
+                        let env = if forcar_main {
+                            let act2 = act.clone();
+                            self.ctx.tg_novo_envio_main(nome_tg, tam, ref_chat.clone(), key, cancel.clone(), Box::new(move |n| { *act2.done.lock().unwrap() = enviado_antes + n; }))
+                        } else {
+                            let act2 = act.clone();
+                            self.ctx.tg_novo_envio(nome_tg, tam, ref_chat.clone(), key, cancel.clone(), Box::new(move |n| { *act2.done.lock().unwrap() = enviado_antes + n; }))
+                        }.map_err(|e| e)?;
                         envio = Some(env);
                         no_envio = 0;
                         idx = i;
@@ -598,7 +662,7 @@ impl WebDav {
                     match ix.put_file(&p, size, parts, now_ms()) { Ok(old) => old, Err(e) => return Err((500, e)) }
                 };
                 let seg = ((now_ms() - act.started) as f64 / 1000.0).max(0.1);
-                self.ctx.log(&format!("Sent to Telegram: {} ({:.1} MB in {} s{})", p, size as f64 / 1048576.0, seg.round(), if key.is_some() { ", encrypted" } else { "" }));
+                self.ctx.log(&format!("Sent to Telegram: {} ({:.1} MB in {} s{}{})", p, size as f64 / 1048576.0, seg.round(), if key.is_some() { ", encrypted" } else { "" }, if usado_pool { ", account pool" } else { "" }));
                 if !old.is_empty() {
                     let ctx = self.ctx.clone();
                     tokio::spawn(async move { tokio::time::sleep(std::time::Duration::from_secs(120)).await; ctx.apagar_orfas(old); });
@@ -641,6 +705,142 @@ impl WebDav {
         let multi = n_partes > 1;
         if multi { format!("📁 {} (part {}/{})", p, i + 1, n_partes) } else { format!("📁 {}", p) }
         .replace(name, name)
+    }
+
+    /// Sends one file through the account pool: the bytes are split into slices (one Telegram
+    /// message each) and different accounts send them at the same time, each one at the Balanced
+    /// pace with at most one message in flight. Returns the index parts in file order.
+    async fn enviar_pool(
+        &self, p: &str, name: &str, total_size: i64, key: Option<[u8; 32]>, tmp: &std::path::Path,
+        workers: &[Arc<PoolWorker>], act: &Arc<Activity>, cancel: &Arc<AtomicBool>,
+    ) -> Result<Vec<Part>, String> {
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+        let total = total_size.max(0) as u64;
+        let tamanhos = crate::pool::planejar_partes(total, workers.len());
+        let n = tamanhos.len();
+        if n == 0 || total == 0 { return Err("Empty files are not sent to Telegram".into()); }
+        let base = self.ctx.pool_reservar(n);
+        let wlen = workers.len();
+        let slots: Arc<Mutex<Vec<Option<Part>>>> = Arc::new(Mutex::new((0..n).map(|_| None).collect()));
+        let prog: Arc<Mutex<Vec<i64>>> = Arc::new(Mutex::new(vec![0i64; n]));
+        let abort = Arc::new(AtomicBool::new(false));
+        let up_cancel = Arc::new(AtomicBool::new(false));
+        // Mirrors the user's cancel button into the flag shared by every slice upload.
+        let watcher = {
+            let cancel = cancel.clone();
+            let abort = abort.clone();
+            let up = up_cancel.clone();
+            tokio::spawn(async move {
+                loop {
+                    if cancel.load(Ordering::SeqCst) || abort.load(Ordering::SeqCst) { up.store(true, Ordering::SeqCst); break; }
+                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                }
+            })
+        };
+        let mut set = tokio::task::JoinSet::new();
+        let mut offset: u64 = 0;
+        for (i, &len) in tamanhos.iter().enumerate() {
+            let worker = workers[(base + i) % wlen].clone();
+            let ini = offset;
+            offset += len;
+            let tmp = tmp.to_path_buf();
+            let nome_base = name.to_string();
+            let up = up_cancel.clone();
+            let slots2 = slots.clone();
+            let prog2 = prog.clone();
+            let act2 = act.clone();
+            let wid = worker.id.clone();
+            let caption = self.caption(p, name, key.is_some(), i, n);
+            set.spawn(async move {
+                let r: Result<Part, String> = async {
+                    if up.load(Ordering::SeqCst) { return Err("Upload cancelled".into()); }
+                    let _permit = worker.busy.clone().acquire_owned().await.map_err(|_| "Account stopped".to_string())?;
+                    if up.load(Ordering::SeqCst) { return Err("Upload cancelled".into()); }
+                    let nome_tg = if key.is_some() { format!("{}.tdc", rand_hex(8)) }
+                        else if n > 1 { format!("{}.parte{:03}", nome_base, i + 1) } else { nome_base.clone() };
+                    let act3 = act2.clone();
+                    let mut env = crate::telegram::Envio::novo(
+                        worker.tg.client.clone(), worker.pacer.clone(), worker.gate.clone(), worker.peer,
+                        nome_tg, len as usize, key, up.clone(),
+                        Box::new(move |done| {
+                            if let Ok(mut pr) = prog2.lock() {
+                                pr[i] = done;
+                                let soma: i64 = pr.iter().sum();
+                                if let Ok(mut d) = act3.done.lock() { *d = soma; }
+                            }
+                        }),
+                    )?;
+                    let mut f = tokio::fs::File::open(&tmp).await.map_err(|e| e.to_string())?;
+                    f.seek(std::io::SeekFrom::Start(ini)).await.map_err(|e| e.to_string())?;
+                    let mut left = len;
+                    let mut buf = vec![0u8; 512 * 1024];
+                    while left > 0 {
+                        if up.load(Ordering::SeqCst) { return Err("Upload cancelled".into()); }
+                        let want = left.min(buf.len() as u64) as usize;
+                        f.read_exact(&mut buf[..want]).await.map_err(|e| format!("Could not read the temporary copy: {}", e))?;
+                        env.escrever(&buf[..want]).await?;
+                        left -= want as u64;
+                    }
+                    let r = env.concluir(&caption).await?;
+                    let part = Part { msg_id: r.msg_id, size: r.size, chat: None, dono: None, cx: r.cx, thumb: None };
+                    if let Ok(mut sl) = slots2.lock() { sl[i] = Some(part.clone()); }
+                    Ok(part)
+                }.await;
+                (wid, r)
+            });
+        }
+        let mut primeiro_erro: Option<(String, String)> = None;
+        while let Some(res) = set.join_next().await {
+            match res {
+                Ok((_wid, Ok(_))) => {}
+                Ok((wid, Err(e))) => {
+                    if !e.contains("cancelled") && !cancel.load(Ordering::SeqCst) {
+                        if primeiro_erro.is_none() { primeiro_erro = Some((wid, e)); }
+                        abort.store(true, Ordering::SeqCst);
+                    }
+                }
+                Err(e) => {
+                    if primeiro_erro.is_none() { primeiro_erro = Some((String::new(), format!("upload task failed: {}", e))); }
+                    abort.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+        abort.store(true, Ordering::SeqCst);
+        up_cancel.store(true, Ordering::SeqCst);
+        watcher.abort();
+        if cancel.load(Ordering::SeqCst) {
+            self.limpar_partes_pool(&slots).await;
+            return Err("Upload cancelled".into());
+        }
+        if let Some((wid, e)) = primeiro_erro {
+            self.ctx.pool_worker_falhou(&wid, &e);
+            self.limpar_partes_pool(&slots).await;
+            return Err(e);
+        }
+        let mut out: Vec<Part> = Vec::with_capacity(n);
+        let mut faltou = false;
+        {
+            let sl = slots.lock().unwrap();
+            for i in 0..n {
+                match &sl[i] { Some(part) => out.push(part.clone()), None => { faltou = true; break; } }
+            }
+        }
+        if faltou {
+            self.limpar_partes_pool(&slots).await;
+            return Err("Upload incomplete: one part did not finish.".into());
+        }
+        let _ = act;
+        Ok(out)
+    }
+
+    async fn limpar_partes_pool(&self, slots: &Arc<Mutex<Vec<Option<Part>>>>) {
+        let ids: Vec<i64> = { let sl = slots.lock().unwrap(); sl.iter().filter_map(|p| p.as_ref().map(|x| x.msg_id)).collect() };
+        if ids.is_empty() { return; }
+        let tg = self.ctx.tg_handle_block();
+        let peer = self.ctx.default_peer();
+        if let (Some(tg), Some(peer)) = (tg, peer) {
+            let _ = crate::telegram::apagar_mensagens(&tg, peer, &ids).await;
+        }
     }
 
     async fn delete(&self, req: &mut Req) -> Result<(), (u16, String)> {
