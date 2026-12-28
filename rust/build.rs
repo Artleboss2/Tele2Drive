@@ -5,6 +5,13 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn achar_rc() -> Option<PathBuf> {
+    // a developer prompt puts rc.exe on PATH first; otherwise use the newest Windows Kits 10 folder
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let exe = dir.join("rc.exe");
+            if exe.is_file() { return Some(exe); }
+        }
+    }
     let kits = PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin");
     let mut versoes: Vec<PathBuf> = std::fs::read_dir(&kits)
         .ok()?
