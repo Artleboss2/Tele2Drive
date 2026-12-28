@@ -387,6 +387,7 @@ function renderPool(p, user) {
   const criando = p.criando;
   const restantes = Math.max(0, max - total);
   $('poolBoxBots').classList.toggle('oculto', !!login || cheio || !!criando);
+  $('poolBoxImportar').classList.toggle('oculto', !!login || cheio || !!criando);
   const qtd = $('poolBotsQtd');
   if (restantes > 0) {
     qtd.max = String(restantes);
@@ -396,8 +397,15 @@ function renderPool(p, user) {
   const avisoEl = $('poolBotsEstado');
   let avisoTxt = '';
   if (criando) {
-    const atual = Math.min((criando.feito || 0) + 1, criando.total || 1);
-    avisoTxt = `Creating helper account ${atual} of ${criando.total || 1} with @BotFather... This takes a few seconds for each one.`;
+    if (criando.modo === 'importar') {
+      const total = criando.total || 0;
+      avisoTxt = total
+        ? `Adding helper account ${Math.min((criando.feito || 0) + 1, total)} of ${total} from @BotFather...`
+        : 'Looking for existing helper bots in @BotFather...';
+    } else {
+      const atual = Math.min((criando.feito || 0) + 1, criando.total || 1);
+      avisoTxt = `Creating helper account ${atual} of ${criando.total || 1} with @BotFather... This takes a few seconds for each one.`;
+    }
   } else if (p.botsAviso) {
     avisoTxt = p.botsAviso;
   }
@@ -420,6 +428,11 @@ $('btPoolCriarBots').onclick = async () => {
   q.value = String(n);
   const r = await chamar($('btPoolCriarBots'), 'poolCriarBots', n);
   if (r) toast('Creating helper accounts with @BotFather...');
+  recarregarEstado();
+};
+$('btPoolImportarBots').onclick = async () => {
+  const r = await chamar($('btPoolImportarBots'), 'poolImportarBots');
+  if (r) toast('Looking for existing helper bots in @BotFather...');
   recarregarEstado();
 };
 $('btPoolEntrar').onclick = async () => {
