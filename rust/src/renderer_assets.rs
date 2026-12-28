@@ -15,3 +15,13 @@ pub fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
         _ => None,
     }
 }
+
+/// Decodes the embedded PNG logo into the icon of the native window (title bar, taskbar, Alt-Tab).
+pub fn window_icon() -> Option<tao::window::Icon> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(ICON_PNG));
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight { return None; }
+    tao::window::Icon::from_rgba(buf[..info.buffer_size()].to_vec(), info.width, info.height).ok()
+}
