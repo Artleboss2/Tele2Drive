@@ -67,6 +67,10 @@ your PC", click **More info › Run anyway** (the program has no paid code-signi
   before it goes to Telegram. Only a scrambled file with a random name remains there — nobody can
   open it, not even Telegram itself. It only opens through Tele2Drive, with your account and your
   password. Off by default.
+- **Custom drive name:** choose what File Explorer calls the drive, under **Options**.
+- **Humanized sending (on by default):** upload parts and file messages get small random pauses
+  and respect Telegram's flood waits. Large copies take a bit longer, but the account and app key
+  stay safe. Choose the pace in **Options** (Cautious, Balanced or Fast).
 - **Sync schedule:** every 5 minutes up to once a day, or daily at a time you choose.
 - **Files of any size:** split into parts of up to 2 GB without you noticing.
 - **Move, rename and copy without re-uploading anything:** only the index changes.
@@ -98,8 +102,11 @@ Windows Explorer ──► T: (WinFsp + rclone; direct upload, no disk cache)
 
 - Every file becomes a message (document) in the private channel; anything above 1.9 GB is split
   into parts.
-- **Streaming upload:** the bytes Windows copies are sent to Telegram in 512 KB chunks, several at
-  a time, with no temporary file. A file only enters the index after Telegram confirms it.
+- **Streaming upload:** the bytes Windows copies are sent to Telegram in 512 KB chunks, with no
+  temporary file. With **Humanized sending** on, the chunks and the file messages are spaced out
+  with small random pauses (fewer chunks in parallel, a cooldown between files), and a split part
+  stays under Telegram's 2 GB / 4,000-part limit. A file only enters the index after Telegram
+  confirms it.
 - **Encryption (optional):** AES-256-CTR per file with a random master key. The index only holds
   that key "wrapped" by your password (scrypt + AES-256-GCM); on the PC it is protected by Windows
   (DPAPI). CTR mode allows opening any slice (video, thumbnail) without downloading the whole file.
@@ -222,10 +229,10 @@ Build notes, the differences against upstream and the known limitations are in
 | `main.js`, `preload.js` | Electron main process, tray and the safe bridge to the UI |
 | `renderer/` | interface (HTML, CSS, JS) |
 | `src/engine.js` | ties everything together: login, index, server, mount, sync |
-| `src/telegram.js` | Telegram connection (GramJS), chunked upload/download, preview cache |
+| `src/telegram.js`, `src/flood-wait.js`, `src/humanize.js` | Telegram connection (GramJS), chunked upload/download, flood-wait handling, humanized sending pace, preview cache |
 | `src/webdav.js` | local WebDAV server the drive talks to |
 | `src/index-store.js` | index of folders and files |
-| `src/mount.js` | mounting with rclone + WinFsp (or `net use`) |
+| `src/mount.js`, `src/autostart.js` | mounting with rclone + WinFsp (or `net use`), Start with Windows entry |
 | `src/sync.js`, `src/pastas.js` | conversation sync and folders = private channels |
 | `src/previas.js`, `src/miniaturas.js` | load cache and icon/thumbnail pre-loader |
 | `src/cifra.js` | optional file encryption (password key vault, AES-256) |
