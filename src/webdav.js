@@ -7,8 +7,11 @@ const path = require('path');
 const crypto = require('crypto');
 const { norm, parentOf, baseOf, tagParte: tagMsg } = require('./index-store');
 
-const PART_SIZE = 1900 * 1024 * 1024; // abaixo do limite de 2 GB por arquivo do Telegram
+// O Telegram recusa arquivos acima de 2 GB e com mais de 4.000 partes (512 KB cada).
+// 1.800 MiB = 3.600 partes, com folga para o cabeçalho do arquivo.
+const PART_SIZE = 1800 * 1024 * 1024;
 const FAKE_TOTAL = 1024 ** 5; // 1 PB: o Windows mostra a unidade como "infinita"
+const TEST_FILE = /^TeraCopyTestFile(?:-\d+)?$/i; // sonda de escrita do TeraCopy: responde OK, não guarda
 
 const esc = (s) => String(s).replace(/[<>&'"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', "'": '&apos;', '"': '&quot;' }[c]));
 const hrefOf = (p, isDir) => {
@@ -265,6 +268,14 @@ class DriveServer {
     // Envio direto: o que chega da unidade vai na hora para o Telegram, sem passar por arquivo no disco.
     // Arquivos acima de 1,9 GB viram várias mensagens (limite de 2 GB por arquivo do Telegram).
     const name = baseOf(p);
+    // O TeraCopy cria TeraCopyTestFile-<n> na unidade para medir a velocidade de escrita e apaga
+    // logo depois. Guardar essas sondas só enchia a unidade e o Telegram de arquivos de teste.
+    if (TEST_FILE.test(name)) {
+      req.resume();
+      await new Promise((resolve) => { req.on('end', resolve); req.on('close', resolve); req.on('error', resolve); });
+      res.writeHead(201);
+      return res.end();
+    }
     const cl = req.headers['content-length'];
     const total = cl !== undefined && /^\d+$/.test(cl) ? Number(cl) : null;
     const nPartes = total !== null ? Math.max(1, Math.ceil(total / PART_SIZE)) : null;
