@@ -143,3 +143,14 @@ details summary { cursor: pointer; color: var(--azul); font-size: 13px; margin-b
 #avisoWinfsp span { flex: 1 1 320px; }
 #listaPastas .conv { cursor: default; }
 #listaPastas button { padding: 6px 12px; font-size: 12px; }
+
+/* multiple accounts (account pool) */
+.pool-linha { align-items: flex-end; }
+.pool-linha label { flex: 1 1 240px; }
+.pool-linha button { padding: 10px 16px; }
+#poolBoxCod b { color: var(--texto); font-weight: 600; }
+#poolContas { max-height: 260px; }
+#poolContas .conv { cursor: default; }
+#poolContas button { padding: 5px 12px; font-size: 12px; }
+.pool-ok { color: var(--verde) !important; }
+.pool-erro { color: var(--rosa) !important; white-space: normal !important; }
