@@ -403,12 +403,195 @@ pub async fn ensure_channel(tg: &TgClient, saved: Option<(String, String, String
 
 async fn cache_channel(tg: &TgClient, info: &ChannelInfo) {
     if let (Ok(id), Ok(hash)) = (info.id.parse::<i64>(), info.hash.parse::<i64>()) {
-        if let Some(pid) = PeerId::channel(id) {
-            let pi = PeerInfo::Channel { id, auth: Some(PeerAuth::from_hash(hash)), kind: Some(ChannelKind::Broadcast) };
-            let _ = tg.session.cache_peer(pi).await;
-            let _ = pid;
+        cache_channel_hash(tg, id, hash).await;
+    }
+}
+
+async fn cache_channel_hash(tg: &TgClient, id: i64, hash: i64) {
+    if let Some(pid) = PeerId::channel(id) {
+        let pi = PeerInfo::Channel { id, auth: Some(PeerAuth::from_hash(hash)), kind: Some(ChannelKind::Broadcast) };
+        let _ = tg.session.cache_peer(pi).await;
+        let _ = pid;
+    }
+}
+
+// ---------- Account pool: add extra accounts to the drive channel ----------
+// Extra accounts join the owner's storage channel through an invite link and are promoted to
+// admins with the right to post (only post_messages: they cannot change or delete anything).
+fn direitos_postagem(post: bool) -> tl::types::ChatAdminRights {
+    tl::types::ChatAdminRights {
+        change_info: false, post_messages: post, edit_messages: false, delete_messages: false,
+        ban_users: false, invite_users: false, pin_messages: false, add_admins: false, anonymous: false,
+        manage_call: false, other: false, manage_topics: false, post_stories: false, edit_stories: false,
+        delete_stories: false, manage_direct_messages: false, manage_ranks: false, manage_linked_peers: false,
+        manage_welcome_messages: false,
+    }
+}
+
+/// Extracts the invite hash from a t.me link ("https://t.me/+hash" or "https://t.me/joinchat/hash").
+pub fn invite_hash(link: &str) -> Option<String> {
+    let s = link.trim().trim_end_matches('/');
+    let tail = if let Some(i) = s.rfind("joinchat/") { &s[i + 9..] }
+        else if let Some(i) = s.rfind("t.me/+") { &s[i + 6..] }
+        else if let Some(i) = s.rfind("t.me/") { (&s[i + 5..]).strip_prefix('+').unwrap_or("") }
+        else { s.trim_start_matches('+') };
+    let h = tail.split(['?', '/']).next().unwrap_or("");
+    if !h.is_empty() && h.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') { Some(h.to_string()) } else { None }
+}
+
+fn extrair_hash_do_canal(updates: &tl::enums::Updates, channel_id: i64) -> Option<i64> {
+    let chats = match updates {
+        tl::enums::Updates::Updates(u) => &u.chats,
+        tl::enums::Updates::Combined(u) => &u.chats,
+        _ => return None,
+    };
+    for c in chats {
+        if let tl::enums::Chat::Channel(ch) = c {
+            if ch.id == channel_id { return ch.access_hash.filter(|h| *h != 0); }
         }
     }
+    None
+}
+
+async fn hash_nos_dialogos(tg: &TgClient, channel_id: i64) -> Option<i64> {
+    let mut it = tg.client.iter_dialogs();
+    let mut n = 0;
+    while let Ok(Some(d)) = it.next().await {
+        n += 1;
+        if n > 500 { break; }
+        if let Peer::Channel(ch) = &d.peer {
+            if ch.raw.id == channel_id { return ch.raw.access_hash.filter(|h| *h != 0); }
+        }
+    }
+    None
+}
+
+async fn exportar_convite(dono: &TgClient, info: &ChannelInfo) -> Result<String, String> {
+    let channel_id: i64 = info.id.parse().map_err(|_| "Bad channel id".to_string())?;
+    let access_hash: i64 = info.hash.parse().map_err(|_| "Bad channel hash".to_string())?;
+    let r = dono.client.invoke(&tl::functions::messages::ExportChatInvite {
+        legacy_revoke_permanent: false,
+        request_needed: false,
+        peer: tl::enums::InputPeer::Channel(tl::types::InputPeerChannel { channel_id, access_hash }),
+        expire_date: None,
+        usage_limit: None,
+        title: None,
+        subscription_pricing: None,
+    }).await.map_err(|e| traduz(&e.to_string()))?;
+    match r {
+        tl::enums::ExportedChatInvite::ChatInviteExported(e) => Ok(e.link),
+        _ => Err("Telegram refused to create the channel invite link.".into()),
+    }
+}
+
+/// Returns (can post, user access_hash) for a member of the channel, or None if not in it.
+async fn participante(dono: &TgClient, peer: PeerRef, user_id: i64) -> Result<Option<(bool, i64)>, String> {
+    let mut it = dono.client.iter_participants(peer);
+    while let Some(p) = it.next().await.map_err(|e| traduz(&e.to_string()))? {
+        if p.user.id().bare_id() == Some(user_id) {
+            let access_hash = match &p.user.raw {
+                tl::enums::User::User(u) => u.access_hash.unwrap_or(0),
+                _ => 0,
+            };
+            let posta = match &p.role {
+                grammers_client::peer::Role::Creator(c) => c.permissions().post_messages(),
+                grammers_client::peer::Role::Admin(a) => a.permissions().post_messages(),
+                _ => false,
+            };
+            return Ok(Some((posta, access_hash)));
+        }
+    }
+    Ok(None)
+}
+
+/// Makes sure `worker` is a member of the owner's channel and can post there (promotes it when
+/// needed). Returns the channel access hash of the worker account.
+pub async fn garantir_membro_admin(dono: &TgClient, info: &ChannelInfo, worker: &TgClient, user_id: i64, hash_salvo: Option<&str>) -> Result<String, String> {
+    let channel_id: i64 = info.id.parse().map_err(|_| "Bad channel id".to_string())?;
+    let dono_peer = peer_do_channel(info)?;
+    let mut w_hash: Option<i64> = hash_salvo.and_then(|h| h.parse::<i64>().ok()).filter(|h| *h != 0);
+    if w_hash.is_none() {
+        if let Some(h) = hash_nos_dialogos(worker, channel_id).await { w_hash = Some(h); }
+    }
+    let mut part = participante(dono, dono_peer, user_id).await?;
+    if part.is_none() {
+        // Not a member yet (or was removed): the owner creates an invite link and the worker joins.
+        let link = exportar_convite(dono, info).await?;
+        let hash = invite_hash(&link).ok_or_else(|| "Telegram returned an invite link in an unknown format.".to_string())?;
+        match worker.client.invoke(&tl::functions::messages::ImportChatInvite { hash }).await {
+            Ok(tl::enums::messages::ChatInviteJoinResult::Ok(ok)) => {
+                if let Some(h) = extrair_hash_do_canal(&ok.updates, channel_id) { w_hash = Some(h); }
+            }
+            Ok(_) => return Err("Telegram asked for extra confirmation to join the channel. Try adding the account again.".into()),
+            Err(e) => {
+                let m = e.to_string();
+                if !m.to_uppercase().contains("USER_ALREADY_PARTICIPANT") { return Err(traduz(&m)); }
+            }
+        }
+        if w_hash.is_none() {
+            if let Some(h) = hash_nos_dialogos(worker, channel_id).await { w_hash = Some(h); }
+        }
+        // Telegram can take a moment to list the new member in the participant list.
+        for _ in 0..8 {
+            part = participante(dono, dono_peer, user_id).await?;
+            if part.is_some() { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        }
+    }
+    let Some((posta, access_hash)) = part else {
+        return Err("Telegram did not show the account in the channel. Try adding it again.".into());
+    };
+    if w_hash.is_none() {
+        if let Some(h) = hash_nos_dialogos(worker, channel_id).await { w_hash = Some(h); }
+    }
+    let Some(w_hash) = w_hash else {
+        return Err("Could not read this account's access to the channel. Remove the account and add it again.".into());
+    };
+    if !posta {
+        if access_hash == 0 { return Err("Telegram did not share the account details. Try adding the account again.".into()); }
+        let user_ref = PeerRef {
+            id: PeerId::user(user_id).ok_or_else(|| "Bad user id".to_string())?,
+            auth: PeerAuth::from_hash(access_hash),
+        };
+        dono.client.set_admin_rights(dono_peer, user_ref)
+            .post_messages(true)
+            .rank("Tele2Drive")
+            .await
+            .map_err(|e| traduz(&e.to_string()))?;
+    }
+    cache_channel_hash(worker, channel_id, w_hash).await;
+    Ok(w_hash.to_string())
+}
+
+/// Makes an extra account leave the channel (used when removing it from the pool).
+pub async fn sair_do_canal(tg: &TgClient, channel_id: i64, channel_hash: i64) -> Result<(), String> {
+    let ic = tl::enums::InputChannel::Channel(tl::types::InputChannel { channel_id, access_hash: channel_hash });
+    // Step down as admin first, in case Telegram does not let an admin leave directly.
+    let _ = tg.client.invoke(&tl::functions::channels::EditAdmin {
+        channel: ic.clone(),
+        user_id: tl::enums::InputUser::UserSelf,
+        admin_rights: tl::enums::ChatAdminRights::Rights(direitos_postagem(false)),
+        rank: None,
+    }).await;
+    tg.client.invoke(&tl::functions::channels::LeaveChannel { channel: ic }).await.map(|_| ()).map_err(|e| traduz(&e.to_string()))
+}
+
+/// Owner-side removal of an account from the channel, used when its session cannot sign in.
+/// Returns true when the account was found in the channel and removed.
+pub async fn remover_do_canal(dono: &TgClient, info: &ChannelInfo, user_id: i64) -> Result<bool, String> {
+    let dono_peer = peer_do_channel(info)?;
+    let Some((_, access_hash)) = participante(dono, dono_peer, user_id).await? else { return Ok(false); };
+    if access_hash == 0 { return Err("Telegram did not share the account details.".into()); }
+    let user_ref = PeerRef {
+        id: PeerId::user(user_id).ok_or_else(|| "Bad user id".to_string())?,
+        auth: PeerAuth::from_hash(access_hash),
+    };
+    // Take away admin rights first (ignored if the account is not an admin anymore), then kick.
+    let _ = dono.client.set_admin_rights(dono_peer, user_ref).await;
+    dono.client.set_banned_rights(dono_peer, user_ref).view_messages(false).duration(std::time::Duration::from_secs(60)).await
+        .map_err(|e| traduz(&e.to_string()))?;
+    let _ = dono.client.set_banned_rights(dono_peer, user_ref).await; // lift the short ban right away
+    Ok(true)
 }
 
 /// PeerRef for a Chat stored in the index (channel/user/self) or None for the default drive channel.
@@ -749,5 +932,19 @@ pub fn info_midia(m: &grammers_client::message::Message) -> Option<MidiaInfo> {
         }
         Media::Photo(_) => None,
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod pool_link_tests {
+    use super::invite_hash;
+
+    #[test]
+    fn reads_private_channel_invite_links() {
+        assert_eq!(invite_hash("https://t.me/+AbCdEf_123"), Some("AbCdEf_123".into()));
+        assert_eq!(invite_hash("https://t.me/joinchat/AbCdEf-123/"), Some("AbCdEf-123".into()));
+        assert_eq!(invite_hash("+AbCdEf123"), Some("AbCdEf123".into()));
+        assert_eq!(invite_hash("https://t.me/tele2drive"), None);
+        assert_eq!(invite_hash(""), None);
     }
 }
