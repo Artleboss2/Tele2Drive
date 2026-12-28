@@ -69,7 +69,13 @@ button:disabled { opacity: .5; cursor: wait; }
 .disco-info { min-width: 0; display: flex; flex-direction: column; gap: 6px; }
 .barra { height: 8px; background: #0b1119; border-radius: 6px; overflow: hidden; }
 .barra i { display: block; height: 100%; background: linear-gradient(90deg, var(--azul), var(--azul-claro)); }
+.barra i.cheio-2 { width: 2%; }
 .disco.montado .barra i { background: linear-gradient(90deg, var(--azul), var(--verde)); }
+.barra-prog { -webkit-appearance: none; appearance: none; display: block; width: 100%; height: 5px; margin: 0; border: 0; border-radius: 6px; overflow: hidden; background: #0b1119; }
+.barra-prog::-webkit-progress-bar { background: #0b1119; border-radius: 6px; }
+.barra-prog::-webkit-progress-value { background: linear-gradient(90deg, var(--azul), var(--azul-claro)); border-radius: 6px; transition: width .2s linear; }
+.barra-prog::-moz-progress-bar { background: linear-gradient(90deg, var(--azul), var(--azul-claro)); border-radius: 6px; }
+.item .barra-prog { grid-column: 1 / -1; }
 .disco-acoes { display: flex; flex-direction: column; gap: 8px; min-width: 180px; }
 .letra { flex-direction: row; align-items: center; justify-content: space-between; }
 .letra select { width: 80px; }
