@@ -8,6 +8,7 @@ const { validarChave } = require('./src/telegram');
 const { spawn } = require('child_process');
 const { winfspInstalled } = require('./src/mount');
 const atualizacao = require('./src/atualizacao');
+const { getAutostart, setAutostart } = require('./src/autostart');
 
 // The public build ships without an app key, so it keeps its own data folder: it can sit next
 // to the personal build without sharing settings, login or index. This must run BEFORE the
@@ -281,11 +282,27 @@ ipcMain.handle('abrirDados', wrap(() => shell.openPath(dataDir)));
 ipcMain.handle('validarChaveApi', wrap((id, hash) => validarChave(id, hash)));
 ipcMain.handle('salvarChaveApi', wrap((id, hash) => engine.setApiKey(id, hash)));
 ipcMain.handle('limparChaveApi', wrap(() => engine.clearApiKey()));
-const LOGIN_ITEM = { path: process.env.PORTABLE_EXECUTABLE_FILE || process.execPath, args: ['--oculto'] };
+// Start with Windows: on Windows the per-user Run key is used (see src/autostart.js) because the
+// portable build must start from its original .exe, not from the temporary extracted copy.
+const LOGIN_ITEM = { path: process.env.PORTABLE_EXECUTABLE_FILE || process.execPath, args: app.isPackaged ? ['--oculto'] : [path.join(__dirname), '--oculto'] };
+const AUTOSTART = { name: VARIANTE === 'public' ? 'Tele2Drive Public' : 'Tele2Drive', exePath: LOGIN_ITEM.path, args: LOGIN_ITEM.args };
+function autoStartEnabled() {
+  return process.platform === 'win32' ? getAutostart(AUTOSTART) : app.getLoginItemSettings(LOGIN_ITEM).openAtLogin;
+}
+function setAutoStart(enabled) {
+  if (process.platform === 'win32') {
+    if (!setAutostart(!!enabled, AUTOSTART)) throw new Error('Windows did not accept the startup entry.');
+    return true;
+  }
+  app.setLoginItemSettings({ openAtLogin: !!enabled, ...LOGIN_ITEM });
+  return true;
+}
 ipcMain.handle('opcoes', wrap(() => ({
   autoMount: config.autoMount !== false,
-  autoStart: app.getLoginItemSettings(LOGIN_ITEM).openAtLogin,
+  autoStart: autoStartEnabled(),
   cacheSizeGB: config.cacheSizeGB || 10,
+  driveName: engine.state().driveName,
+  humanizar: engine._humanizarInfo(),
   miniaturas: config.miniaturas !== false,
   modoEnvio: config.modoEnvio === 'cache' ? 'cache' : 'direto',
   cachePreviasMB: engine._limitePrevias(),
@@ -297,9 +314,12 @@ ipcMain.handle('salvarOpcoes', wrap(async (o) => {
   if ('autoMount' in o) config.autoMount = !!o.autoMount;
   if ('cacheSizeGB' in o) engine.setCacheSize(o.cacheSizeGB);
   if ('miniaturas' in o) engine.setMiniaturas(o.miniaturas);
-  if ('autoStart' in o) app.setLoginItemSettings({ openAtLogin: !!o.autoStart, ...LOGIN_ITEM });
+  if ('autoStart' in o) setAutoStart(o.autoStart);
+  if ('humanizar' in o) engine.setHumanizar(o.humanizar || {});
+  const renamed = 'driveName' in o && engine.setDriveName(o.driveName);
   saveConfig(config);
-  const remontar = engine.setOpcoesCache({ modoEnvio: o.modoEnvio, cachePreviasMB: o.cachePreviasMB, pastaCache: o.pastaCache });
+  let remontar = engine.setOpcoesCache({ modoEnvio: o.modoEnvio, cachePreviasMB: o.cachePreviasMB, pastaCache: o.pastaCache });
+  remontar = remontar || renamed;
   if (remontar) {
     const ocupado = engine.server && [...engine.server.active.values()].some((a) => a.type === 'enviando');
     if (ocupado) return { remontar: 'depois' };
