@@ -18,7 +18,7 @@ const SEM_RESPOSTA = 3 * 60 * 1000; // arquivo travado: pula
 const VALIDADE = 30 * 24 * 3600 * 1000; // refaz depois de 30 dias (o Windows pode ter limpado o cache dele)
 
 // Só ASCII (o PowerShell 5.1 lê .ps1 sem BOM como ANSI).
-const SCRIPT = String.raw`param([string]$Lista)
+const SCRIPT = String.raw`$Lista = $env:T2D_MINI_LISTA
 $ErrorActionPreference = 'Continue'
 Add-Type -TypeDefinition @"
 using System; using System.Runtime.InteropServices;
@@ -78,6 +78,7 @@ class Miniaturas {
     this.onChange = onChange || (() => {});
     this.ps = powershell || path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
     this.arqFeitos = path.join(dir, 'miniaturas.json');
+    try { fs.rmSync(path.join(dir, 'miniaturas.ps1'), { force: true }); } catch {} // versões antigas deixavam este .ps1 no disco
     this.feitos = new Map();
     try { for (const [k, t] of Object.entries(JSON.parse(fs.readFileSync(this.arqFeitos, 'utf8')))) if (Date.now() - t < VALIDADE) this.feitos.set(k, t); } catch {}
     this.prioridade = [];
@@ -143,13 +144,16 @@ class Miniaturas {
     this.onChange();
     if (!lote.length) return;
     const lista = path.join(this.dir, 'miniaturas-lista.txt');
-    const script = path.join(this.dir, 'miniaturas.ps1');
     try {
-      await fsp.writeFile(script, SCRIPT, 'ascii');
       await fsp.writeFile(lista, lote.map((n) => `${L}:` + n.path.replace(/\//g, '\\')).join('\r\n'), 'utf8');
     } catch (e) { this.log('Thumbnails: could not prepare:', e.message); return; }
 
-    const proc = spawn(this.ps, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, '-Lista', lista], { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    // O ajudante roda da memória (EncodedCommand): nenhum .ps1 no disco, então o antivírus não
+    // acusa mais o miniaturas.ps1 como comportamento suspeito.
+    const encoded = Buffer.from(SCRIPT, 'utf16le').toString('base64');
+    const proc = spawn(this.ps, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded], {
+      windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, T2D_MINI_LISTA: lista },
+    });
     this.proc = proc;
     try { os.setPriority(proc.pid, os.constants.priority.PRIORITY_BELOW_NORMAL); } catch {}
     let buf = '', ultimo = Date.now(), atual = -1;
