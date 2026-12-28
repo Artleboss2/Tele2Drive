@@ -406,26 +406,56 @@ impl Engine {
         Envio::novo(tg.client, self.pacer.clone(), self.gate.clone(), peer, nome, tam, chave, cancel, on_progress)
     }
 
-    pub async fn tg_ler_trecho(&self, part: &Part, offset: u64) -> Result<Vec<u8>, String> {
+    /// Reads one block of a file part. Transient/short reads are retried and never become a
+    /// "missing file" signal. Callers must treat every error as read-only (never delete the node
+    /// or its other parts from a read failure).
+    pub async fn tg_ler_trecho(&self, part: &Part, offset: u64) -> Result<Vec<u8>, crate::telegram::ErroLeitura> {
+        use crate::telegram::ErroLeitura;
+        let total = part.size.max(0) as u64;
+        if offset >= total {
+            return Err(ErroLeitura::OutOfRange(format!("Offset {} is past the end of the part ({} bytes)", offset, total)));
+        }
+        let esperado = (total - offset).min(telegram::CHUNK) as usize;
         let chave = format!("{}@{}", crate::util::tag_parte_chat(&part.chat, part.msg_id), offset);
         if let Some(pv) = self.previas.lock().unwrap().clone() {
-            if let Some(b) = pv.ler(&chave, offset) { return Ok(b); }
-        }
-        let tg = self.tg.lock().await.clone().ok_or("Not signed in")?;
-        let peer = self.peer_para_parte(part).ok_or("Unknown chat for this part")?;
-        let enc = telegram::ler_trecho(&tg, &peer, part, offset).await?;
-        let out = match &part.cx {
-            Some(iv) => {
-                let k = *self.cifra_key.lock().unwrap();
-                let k = k.ok_or("EACCES: This file is encrypted. Enter the encryption password in Options to open it.")?;
-                crypto::aplicar_ctr(&k, iv, offset, &enc)?
+            if let Some(b) = pv.ler(&chave, offset) {
+                if b.len() == esperado { return Ok(b); }
             }
-            None => enc,
-        };
-        if out.len() as u64 == telegram::CHUNK || offset == 0 {
-            if let Some(pv) = self.previas.lock().unwrap().clone() { pv.gravar(&chave, offset, &out); }
         }
-        Ok(out)
+        let tg = self.tg.lock().await.clone().ok_or_else(|| ErroLeitura::Transient("Not signed in".into()))?;
+        let peer = self.peer_para_parte(part).ok_or_else(|| ErroLeitura::Other("Unknown chat for this part".into()))?;
+        let mut ultimo: Option<ErroLeitura> = None;
+        for tentativa in 0..3u32 {
+            if tentativa > 0 {
+                let espera = if tentativa == 1 { 150 } else { 400 };
+                tokio::time::sleep(std::time::Duration::from_millis(espera)).await;
+            }
+            match telegram::ler_trecho(&tg, &peer, part, offset).await {
+                Ok(enc) => {
+                    let out = match &part.cx {
+                        Some(iv) => {
+                            let k = *self.cifra_key.lock().unwrap();
+                            let k = k.ok_or_else(|| ErroLeitura::Crypto("EACCES: This file is encrypted. Enter the encryption password in Options to open it.".into()))?;
+                            crypto::aplicar_ctr(&k, iv, offset, &enc).map_err(|e| ErroLeitura::Crypto(e.to_string()))?
+                        }
+                        None => enc,
+                    };
+                    if out.len() != esperado {
+                        ultimo = Some(ErroLeitura::Transient(format!("Decrypted block has {} bytes, expected {}", out.len(), esperado)));
+                        continue;
+                    }
+                    if out.len() as u64 == telegram::CHUNK || offset == 0 {
+                        if let Some(pv) = self.previas.lock().unwrap().clone() { pv.gravar(&chave, offset, &out); }
+                    }
+                    return Ok(out);
+                }
+                Err(e) => {
+                    if e.transitorio() && tentativa < 2 { ultimo = Some(e); continue; }
+                    return Err(e);
+                }
+            }
+        }
+        Err(ultimo.unwrap_or_else(|| ErroLeitura::Transient("Download failed".into())))
     }
 
     pub fn apagar_orfas(&self, partes: Vec<Part>) {
