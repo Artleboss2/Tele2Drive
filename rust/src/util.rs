@@ -144,6 +144,39 @@ pub fn data_nome(ts_secs: i64) -> String {
 }
 
 /// (year, month, day, hour, minute, second) in UTC.
+/// Days since 1970-01-01 for a civil date (inverse of the date part of `civil_from_unix`).
+pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// Current difference between local time and UTC, in milliseconds (e.g. +3600000 in Paris in winter).
+#[cfg(windows)]
+pub fn local_utc_offset_ms() -> i64 {
+    #[repr(C)]
+    struct SystemTime { year: u16, month: u16, day_of_week: u16, day: u16, hour: u16, minute: u16, second: u16, milliseconds: u16 }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLocalTime(lp: *mut SystemTime);
+        fn GetSystemTime(lp: *mut SystemTime);
+    }
+    fn to_ms(st: &SystemTime) -> i64 {
+        let days = days_from_civil(st.year as i64, st.month as i64, st.day as i64);
+        (days * 86400 + st.hour as i64 * 3600 + st.minute as i64 * 60 + st.second as i64) * 1000 + st.milliseconds as i64
+    }
+    let zero = || SystemTime { year: 0, month: 0, day_of_week: 0, day: 0, hour: 0, minute: 0, second: 0, milliseconds: 0 };
+    let mut loc = zero(); let mut utc = zero();
+    unsafe { GetLocalTime(&mut loc); GetSystemTime(&mut utc); }
+    to_ms(&loc) - to_ms(&utc)
+}
+
+#[cfg(not(windows))]
+pub fn local_utc_offset_ms() -> i64 { 0 }
+
 pub fn civil_from_unix(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
     let days = secs.div_euclid(86400);
     let rem = secs.rem_euclid(86400);
