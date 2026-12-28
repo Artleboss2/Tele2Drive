@@ -33,6 +33,8 @@ pub struct Part {
     pub thumb: Option<String>,
 }
 
+fn is_false(b: &bool) -> bool { !*b }
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct Node {
     pub path: String,
@@ -42,6 +44,9 @@ pub struct Node {
     pub size: i64,
     #[serde(default)]
     pub parts: Vec<Part>,
+    /// Real zero-byte file. LOCK must never create this marker.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub empty: bool,
     #[serde(default)]
     pub mtime: i64,
     #[serde(default)]
@@ -215,9 +220,10 @@ impl IndexStore {
         let old = self.get(&n);
         if old.as_ref().map(|o| o.is_dir()).unwrap_or(false) { return Err("It is a folder".into()); }
         let now = now_ms();
+        let empty = size == 0 && parts.is_empty();
         let node = Node {
             path: old.as_ref().map(|o| o.path.clone()).unwrap_or(n.clone()),
-            kind: "file".into(), size, parts,
+            kind: "file".into(), size, parts, empty,
             mtime: if mtime > 0 { mtime } else { now },
             ctime: old.as_ref().map(|o| o.ctime).unwrap_or(now),
         };
@@ -229,106 +235,142 @@ impl IndexStore {
         Ok(old_parts)
     }
 
+    fn subtree(&self, key: &str, out: &mut Vec<Node>) {
+        if let Some(nd) = self.nodes.get(key) { out.push(nd.clone()); }
+        if let Some(kids) = self.children.get(key) {
+            let mut v: Vec<&String> = kids.iter().collect();
+            v.sort();
+            for c in v { self.subtree(c, out); }
+        }
+    }
+
+    /// Removes a node and its whole subtree without saving or notifying.
+    fn remove_subtree_raw(&mut self, key: &str, removed: &mut Vec<Part>, now: i64) -> Option<Node> {
+        let nd = self.nodes.get(key).cloned()?;
+        if nd.is_dir() {
+            let kids: Vec<String> = self.children.get(key).map(|s| s.iter().cloned().collect()).unwrap_or_default();
+            for c in kids { let _ = self.remove_subtree_raw(&c, removed, now); }
+        } else {
+            removed.extend(nd.parts.iter().cloned());
+        }
+        self.nodes.remove(key);
+        self.children.remove(key);
+        self.set_tomb(key, now);
+        Some(nd)
+    }
+
+    fn unlink_from_parent(&mut self, key: &str, path: &str) {
+        let pk = key_of(&parent_of(path));
+        if let Some(set) = self.children.get_mut(&pk) { set.remove(key); }
+    }
+
     pub fn remove(&mut self, p: &str) -> Result<Vec<Part>, String> {
         let k = key_of(p);
         if k == "/" { return Err("Cannot delete the root".into()); }
         let node = self.nodes.get(&k).cloned().ok_or_else(|| "Not found".to_string())?;
         let mut removed: Vec<Part> = Vec::new();
-        let now = now_ms();
-        fn walk(ix: &mut IndexStore, key: &str, removed: &mut Vec<Part>, now: i64) {
-            let Some(nd) = ix.nodes.get(key).cloned() else { return };
-            if nd.is_dir() {
-                let kids: Vec<String> = ix.children.get(key).map(|s| s.iter().cloned().collect()).unwrap_or_default();
-                for c in kids { walk(ix, &c, removed, now); }
-            } else {
-                removed.extend(nd.parts.iter().cloned());
-            }
-            ix.nodes.remove(key);
-            ix.children.remove(key);
-            ix.set_tomb(key, now);
-        }
-        walk(self, &k, &mut removed, now);
-        let pk = key_of(&parent_of(&node.path));
-        if let Some(set) = self.children.get_mut(&pk) { set.remove(&k); }
+        self.remove_subtree_raw(&k, &mut removed, now_ms());
+        self.unlink_from_parent(&k, &node.path);
         self.changed();
         Ok(removed)
+    }
+
+    fn path_is_ancestor(ancestor: &str, descendant: &str) -> bool {
+        if ancestor == descendant { return false; }
+        if ancestor == "/" { return descendant.starts_with('/'); }
+        descendant.starts_with(&format!("{}/", ancestor))
+    }
+
+    fn validar_movimento_copia(&self, from: &str, to: &str, is_copy: bool) -> Result<(Node, String, String), String> {
+        let src = self.get(from).ok_or_else(|| "Source does not exist".to_string())?;
+        let src_path = src.path.clone();
+        let dst = crate::util::norm(to);
+        let fk = key_of(&src_path);
+        let dk = key_of(&dst);
+        if fk == "/" || dk == "/" { return Err("Cannot move or copy the root".into()); }
+        if dk == fk {
+            if is_copy { return Err("Cannot copy a path into itself".into()); }
+        } else if Self::path_is_ancestor(&dk, &fk) || Self::path_is_ancestor(&fk, &dk) {
+            return Err("Cannot move or copy a path into itself or its parent".into());
+        }
+        let parent = self.get(&parent_of(&dst));
+        if !matches!(parent, Some(nd) if nd.is_dir()) { return Err("Destination folder does not exist".into()); }
+        Ok((src, src_path, dst))
+    }
+
+    fn restaurar_snapshot(&mut self, snap: (HashMap<String, Node>, HashMap<String, HashSet<String>>, Map<String, Value>, i64)) {
+        self.nodes = snap.0;
+        self.children = snap.1;
+        self.meta = snap.2;
+        self.rev = snap.3;
     }
 
     pub fn move_node(&mut self, from: &str, to: &str, overwrite: bool) -> Result<Vec<Part>, String> {
-        let src = self.get(from).ok_or_else(|| "Source does not exist".to_string())?;
-        let dst = crate::util::norm(to);
-        let fk = key_of(from);
+        let (_, src_path, dst) = self.validar_movimento_copia(from, to, false)?;
+        let fk = key_of(&src_path);
         let dk = key_of(&dst);
-        if dk == fk && src.path == dst { return Ok(Vec::new()); }
-        if dk != fk && format!("{}/", dk).starts_with(&format!("{}/", fk)) { return Err("Cannot move a folder into itself".into()); }
-        let parent = self.get(&parent_of(&dst));
-        if !matches!(parent, Some(nd) if nd.is_dir()) { return Err("Destination folder does not exist".into()); }
-        let mut removed = Vec::new();
-        if self.get(&dst).is_some() && dk != fk {
-            if !overwrite { return Err("Destination already exists".into()); }
-            removed = self.remove(&dst)?;
-        }
-        // collect subtree (parents before children)
-        fn walk(ix: &IndexStore, key: &str, out: &mut Vec<Node>) {
-            if let Some(nd) = ix.nodes.get(key) { out.push(nd.clone()); }
-            if let Some(kids) = ix.children.get(key) {
-                let mut v: Vec<&String> = kids.iter().collect();
-                v.sort();
-                for c in v { walk(ix, c, out); }
+        if dk == fk && src_path == dst { return Ok(Vec::new()); }
+        let dst_existente = self.get(&dst).is_some() && dk != fk;
+        if dst_existente && !overwrite { return Err("Destination already exists".into()); }
+        let snap = (self.nodes.clone(), self.children.clone(), self.meta.clone(), self.rev);
+        let result: Result<Vec<Part>, String> = (|| {
+            let mut items = Vec::new();
+            self.subtree(&fk, &mut items);
+            if items.is_empty() { return Err("Source does not exist".into()); }
+            let now = now_ms();
+            let mut removed = Vec::new();
+            if dst_existente {
+                let _ = self.remove_subtree_raw(&dk, &mut removed, now);
+                self.unlink_from_parent(&dk, &dst);
             }
+            let mut source_parts = Vec::new();
+            let _ = self.remove_subtree_raw(&fk, &mut source_parts, now);
+            self.unlink_from_parent(&fk, &src_path);
+            for mut nd in items {
+                let suffix = nd.path.strip_prefix(&src_path).unwrap_or("").to_string();
+                nd.path = format!("{}{}", dst, suffix);
+                let k = key_of(&nd.path);
+                self.insert(nd).map_err(|e| e)?;
+                self.clear_tomb(&k);
+            }
+            Ok(removed)
+        })();
+        match result {
+            Ok(removed) => { self.changed(); Ok(removed) }
+            Err(e) => { self.restaurar_snapshot(snap); Err(e) }
         }
-        let mut items = Vec::new();
-        walk(self, &fk, &mut items);
-        let src_path = src.path.clone();
-        let now = now_ms();
-        for nd in &items {
-            let k = key_of(&nd.path);
-            self.nodes.remove(&k);
-            self.children.remove(&k);
-            self.set_tomb(&k, now);
-        }
-        if let Some(set) = self.children.get_mut(&key_of(&parent_of(&src_path))) { set.remove(&fk); }
-        for mut nd in items {
-            let suffix = nd.path.strip_prefix(&src_path).unwrap_or("").to_string();
-            nd.path = format!("{}{}", dst, suffix);
-            let k = key_of(&nd.path);
-            self.insert(nd)?;
-            self.clear_tomb(&k);
-        }
-        self.changed();
-        Ok(removed)
     }
 
     pub fn copy_node(&mut self, from: &str, to: &str, overwrite: bool) -> Result<Vec<Part>, String> {
-        let src = self.get(from).ok_or_else(|| "Source does not exist".to_string())?;
-        let dst = crate::util::norm(to);
-        let mut removed = Vec::new();
-        if self.get(&dst).is_some() {
-            if !overwrite { return Err("Destination already exists".into()); }
-            removed = self.remove(&dst)?;
-        }
-        let src_path = src.path.clone();
-        fn walk(ix: &IndexStore, key: &str, out: &mut Vec<Node>) {
-            if let Some(nd) = ix.nodes.get(key) { out.push(nd.clone()); }
-            if let Some(kids) = ix.children.get(key) {
-                let mut v: Vec<&String> = kids.iter().collect();
-                v.sort();
-                for c in v { walk(ix, c, out); }
+        let (_, src_path, dst) = self.validar_movimento_copia(from, to, true)?;
+        let fk = key_of(&src_path);
+        let dk = key_of(&dst);
+        let dst_existente = self.get(&dst).is_some();
+        if dst_existente && !overwrite { return Err("Destination already exists".into()); }
+        let snap = (self.nodes.clone(), self.children.clone(), self.meta.clone(), self.rev);
+        let result: Result<Vec<Part>, String> = (|| {
+            let mut items = Vec::new();
+            self.subtree(&fk, &mut items);
+            if items.is_empty() { return Err("Source does not exist".into()); }
+            let now = now_ms();
+            let mut removed = Vec::new();
+            if dst_existente {
+                let _ = self.remove_subtree_raw(&dk, &mut removed, now);
+                self.unlink_from_parent(&dk, &dst);
             }
+            for mut nd in items {
+                let suffix = nd.path.strip_prefix(&src_path).unwrap_or("").to_string();
+                nd.path = format!("{}{}", dst, suffix);
+                let k = key_of(&nd.path);
+                self.insert(nd).map_err(|e| e)?;
+                self.clear_tomb(&k);
+            }
+            Ok(removed)
+        })();
+        match result {
+            Ok(removed) => { self.changed(); Ok(removed) }
+            Err(e) => { self.restaurar_snapshot(snap); Err(e) }
         }
-        let mut items = Vec::new();
-        walk(self, &key_of(from), &mut items);
-        for nd in items {
-            let suffix = nd.path.strip_prefix(&src_path).unwrap_or("").to_string();
-            let path = format!("{}{}", dst, suffix);
-            let mut copy = nd;
-            copy.path = path.clone();
-            let k = key_of(&path);
-            self.insert(copy)?;
-            self.clear_tomb(&k);
-        }
-        self.changed();
-        Ok(removed)
     }
 
     pub fn tomb_at(&self, p: &str) -> i64 { self.tomb_key(&key_of(p)).unwrap_or(0) }
@@ -629,4 +671,114 @@ pub fn chat_key(chat: &Option<Chat>) -> Option<String> {
 
 pub fn parte_key(chat: &Option<Chat>, msg_id: i64) -> Option<String> {
     chat_key(chat).map(|k| format!("{}:{}", k, msg_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_store() -> IndexStore {
+        let dir = std::env::temp_dir().join(format!("t2d-index-test-{}-{}", std::process::id(), crate::util::rand_hex(6)));
+        let _ = fs::create_dir_all(&dir);
+        IndexStore::new(dir.join("indice.json"), None)
+    }
+
+    fn cleanup(ix: &IndexStore) {
+        if let Some(d) = ix.file.parent() { let _ = fs::remove_dir_all(d); }
+    }
+
+    fn part(id: i64, size: i64) -> Part {
+        Part { msg_id: id, size, ..Default::default() }
+    }
+
+    fn snapshot(ix: &IndexStore) -> (Value, Value, i64) {
+        let j = ix.to_json();
+        (j["nodes"].clone(), j["meta"].clone(), ix.rev)
+    }
+
+    #[test]
+    fn move_and_copy_reject_ancestors_and_root_before_any_mutation() {
+        let mut ix = temp_store();
+        ix.mkdirp("/a", true).unwrap();
+        ix.put_file("/a/b.txt", 10, vec![part(1, 10)], 100).unwrap();
+        let before = snapshot(&ix);
+        let attempts = [
+            ix.move_node("/a/b.txt", "/a", true),
+            ix.copy_node("/a/b.txt", "/a", true),
+            ix.move_node("/a/b.txt", "/", true),
+            ix.copy_node("/a/b.txt", "/", true),
+            ix.move_node("/", "/a", true),
+            ix.copy_node("/", "/a", true),
+            ix.move_node("/a", "/a/b.txt", true),
+            ix.copy_node("/a", "/a/b.txt", true),
+            ix.copy_node("/a/b.txt", "/a/b.txt", true),
+        ];
+        for r in attempts { assert!(r.is_err()); assert_eq!(snapshot(&ix), before, "failed move/copy changed the index"); }
+        assert!(ix.get("/a/b.txt").is_some());
+        cleanup(&ix);
+    }
+
+    #[test]
+    fn move_overwrite_is_consistent_and_returns_only_old_destination_parts() {
+        let mut ix = temp_store();
+        ix.mkdirp("/dest", true).unwrap();
+        ix.put_file("/dest/old.txt", 5, vec![part(2, 5)], 100).unwrap();
+        ix.put_file("/src.txt", 7, vec![part(1, 7)], 100).unwrap();
+        let removed = ix.move_node("/src.txt", "/dest", true).unwrap();
+        assert_eq!(removed.iter().map(|p| p.msg_id).collect::<Vec<_>>(), vec![2]);
+        assert!(ix.get("/src.txt").is_none());
+        assert!(ix.get("/dest/old.txt").is_none());
+        let dest = ix.get("/dest").unwrap();
+        assert!(!dest.is_dir());
+        assert_eq!(dest.parts[0].msg_id, 1);
+        assert!(ix.list("/dest").is_empty());
+        assert_eq!(ix.tomb_at("/dest"), 0, "new destination path must not stay tombstoned");
+        assert!(ix.tomb_at("/src.txt") > 0, "old source path must stay tombstoned for other PCs");
+        cleanup(&ix);
+    }
+
+    #[test]
+    fn copy_folder_to_sibling_keeps_source_and_its_parts() {
+        let mut ix = temp_store();
+        ix.mkdirp("/a", true).unwrap();
+        ix.put_file("/a/b.txt", 3, vec![part(9, 3)], 100).unwrap();
+        let removed = ix.copy_node("/a", "/a2", true).unwrap();
+        assert!(removed.is_empty());
+        assert_eq!(ix.get("/a/b.txt").unwrap().parts[0].msg_id, 9);
+        assert_eq!(ix.get("/a2/b.txt").unwrap().parts[0].msg_id, 9);
+        assert_eq!(ix.list("/a2").len(), 1);
+        cleanup(&ix);
+    }
+
+    #[test]
+    fn copy_overwrite_returns_old_destination_parts_and_keeps_source() {
+        let mut ix = temp_store();
+        ix.put_file("/src.txt", 4, vec![part(1, 4)], 100).unwrap();
+        ix.put_file("/dest.txt", 6, vec![part(2, 6)], 100).unwrap();
+        let removed = ix.copy_node("/src.txt", "/dest.txt", true).unwrap();
+        assert_eq!(removed.iter().map(|p| p.msg_id).collect::<Vec<_>>(), vec![2]);
+        assert_eq!(ix.get("/src.txt").unwrap().parts[0].msg_id, 1);
+        assert_eq!(ix.get("/dest.txt").unwrap().parts[0].msg_id, 1);
+        cleanup(&ix);
+    }
+
+    #[test]
+    fn real_empty_file_is_marked_explicitly_and_round_trips() {
+        let mut ix = temp_store();
+        let old = ix.put_file("/zero.bin", 0, Vec::new(), 100).unwrap();
+        assert!(old.is_empty());
+        assert!(ix.get("/zero.bin").unwrap().empty);
+        let json = ix.to_json();
+        let node = json["nodes"].as_array().unwrap().iter().find(|n| n["path"] == "/zero.bin").unwrap();
+        assert_eq!(node["empty"], json!(true));
+        let mut reloaded = IndexStore::new(ix.file.clone(), None);
+        reloaded.from_json(&json);
+        assert!(reloaded.get("/zero.bin").unwrap().empty);
+        assert!(reloaded.list("/").iter().any(|n| n.path == "/zero.bin"));
+        ix.put_file("/one.bin", 1, vec![part(3, 1)], 100).unwrap();
+        let json = ix.to_json();
+        let one = json["nodes"].as_array().unwrap().iter().find(|n| n["path"] == "/one.bin").unwrap();
+        assert!(one.get("empty").is_none(), "normal files must not carry the empty marker");
+        cleanup(&ix);
+    }
 }

@@ -1225,34 +1225,79 @@ pub fn tag_de_chat(chat: &Option<Chat>) -> Option<PeerRef> {
 }
 
 // ---------- Downloading ----------
-/// Reads 1 MB starting at `offset` (multiple of CHUNK) of a part message.
-pub async fn ler_trecho(tg: &TgClient, default_peer: &PeerRef, part: &Part, offset: u64) -> Result<Vec<u8>, String> {
+/// Typed read failure. A read must never look like a permanent delete unless Telegram
+/// explicitly confirmed that the message is missing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ErroLeitura {
+    Missing(String),
+    Transient(String),
+    OutOfRange(String),
+    Unsupported(String),
+    Crypto(String),
+    Other(String),
+}
+
+impl ErroLeitura {
+    pub fn mensagem(&self) -> &str {
+        match self {
+            ErroLeitura::Missing(m) | ErroLeitura::Transient(m) | ErroLeitura::OutOfRange(m)
+            | ErroLeitura::Unsupported(m) | ErroLeitura::Crypto(m) | ErroLeitura::Other(m) => m,
+        }
+    }
+    pub fn transitorio(&self) -> bool { matches!(self, ErroLeitura::Transient(_)) }
+    pub fn faltando(&self) -> bool { matches!(self, ErroLeitura::Missing(_)) }
+}
+
+impl std::fmt::Display for ErroLeitura {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.mensagem()) }
+}
+
+/// Checks that a downloaded chunk matches the expected bytes for this part/offset.
+pub fn validar_trecho(part: &Part, offset: u64, buf: &[u8]) -> Result<(), ErroLeitura> {
+    let total = part.size.max(0) as u64;
+    if offset >= total {
+        return Err(ErroLeitura::OutOfRange(format!("Offset {} is past the end of the part ({} bytes)", offset, total)));
+    }
+    let esperado = (total - offset).min(CHUNK) as usize;
+    if buf.len() != esperado {
+        return Err(ErroLeitura::Transient(format!("Short read: got {} of {} bytes", buf.len(), esperado)));
+    }
+    Ok(())
+}
+
+/// Reads up to 1 MB starting at `offset` (multiple of CHUNK) of a part message.
+pub async fn ler_trecho(tg: &TgClient, default_peer: &PeerRef, part: &Part, offset: u64) -> Result<Vec<u8>, ErroLeitura> {
+    let total = part.size.max(0) as u64;
+    if offset >= total {
+        return Err(ErroLeitura::OutOfRange(format!("Offset {} is past the end of the part ({} bytes)", offset, total)));
+    }
+    let esperado = (total - offset).min(CHUNK) as usize;
     let peer = match &part.chat {
-        Some(c) => peer_ref_de_chat(c).ok_or("Unknown chat for this part")?,
+        Some(c) => peer_ref_de_chat(c).ok_or_else(|| ErroLeitura::Other("Unknown chat for this part".into()))?,
         None => *default_peer,
     };
-    let msgs = tg.client.get_messages_by_id(peer, &[part.msg_id as i32]).await.map_err(|e| e.to_string())?;
-    let Some(Some(msg)) = msgs.into_iter().next() else { return Err("ENOENT: message not found".into()); };
-    let Some(media) = msg.media() else { return Err("ENOENT: message has no file (was it deleted?)".into()); };
-    if !matches!(media, Media::Document(_) | Media::Photo(_)) { return Err("ENOENT: unsupported media".into()); }
+    let msgs = tg.client.get_messages_by_id(peer, &[part.msg_id as i32]).await.map_err(|e| ErroLeitura::Transient(e.to_string()))?;
+    let Some(Some(msg)) = msgs.into_iter().next() else { return Err(ErroLeitura::Missing("Message not found".into())); };
+    let Some(media) = msg.media() else { return Err(ErroLeitura::Missing("Message has no file".into())); };
+    if !matches!(media, Media::Document(_) | Media::Photo(_)) {
+        return Err(ErroLeitura::Unsupported("Unsupported media type for a file part".into()));
+    }
     // 512 KB chunks are the unit of a range request: skip the chunks before `offset`.
     let skip = (offset / (512 * 1024)) as i32;
     let mut it = tg.client.iter_download(&media).chunk_size(512 * 1024).skip_chunks(skip);
-    let mut out: Vec<u8> = Vec::with_capacity(CHUNK as usize);
-    let mut got = 0usize;
-    while got < CHUNK as usize {
+    let mut out: Vec<u8> = Vec::with_capacity(esperado);
+    while out.len() < esperado {
         match it.next().await {
             Ok(Some(b)) => {
-                let n = b.len();
-                out.extend_from_slice(&b);
-                got += n;
-                if n < 512 * 1024 { break; }
+                if b.is_empty() { return Err(ErroLeitura::Transient("Empty download chunk".into())); }
+                let falta = esperado - out.len();
+                out.extend_from_slice(&b[..b.len().min(falta)]);
             }
             Ok(None) => break,
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(ErroLeitura::Transient(e.to_string())),
         }
     }
-    if out.is_empty() { return Err("ENOENT: message not found or deleted".into()); }
+    validar_trecho(part, offset, &out)?;
     Ok(out)
 }
 
