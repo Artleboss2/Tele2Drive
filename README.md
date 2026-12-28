@@ -44,7 +44,7 @@ space with no file-size limit**.
 | File | What it is |
 |---|---|
 | [**Tele2Drive-Rust-Public.zip**](../../releases/latest/download/Tele2Drive-Rust-Public.zip) | Rust edition, public build (recommended): `Tele2Drive-Public-Portable.exe` with `vendor\` (rclone, WinFsp). Extract the folder and run the .exe |
-| [**Tele2Drive-Public-Portable.exe**](../../releases/latest/download/Tele2Drive-Public-Portable.exe) | Rust edition exe alone (8.6 MB, no Electron). Put `vendor\rclone.exe` and `vendor\winfsp.msi` next to it or in `Tele2Drive-dados\vendor\`. Keeps data in the `Tele2Drive-dados` folder next to the .exe |
+| [**Tele2Drive-Public-Portable.exe**](../../releases/latest/download/Tele2Drive-Public-Portable.exe) | Rust edition exe alone (9.2 MB, no Electron). Put `vendor\rclone.exe` and `vendor\winfsp.msi` next to it or in `Tele2Drive-dados\vendor\`. Keeps data in the `Tele2Drive-dados` folder next to the .exe |
 
 Both builds ship **without a Telegram app key**: on first run you paste your own `api_id`/`api_hash`
 from [my.telegram.org](https://my.telegram.org) (*API development tools*) — see
