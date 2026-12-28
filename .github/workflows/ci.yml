@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Rust check
+        working-directory: rust
+        run: cargo check --release --locked
+
+      - name: Rust tests
+        working-directory: rust
+        run: cargo test --release --locked
+
+      - name: Renderer syntax check
+        run: node --check renderer/app.js
+
+      - name: Renderer wiring check
+        run: node build/check-wiring.js
+
+      - name: Legacy JS tests (offline, no Electron)
+        shell: bash
+        run: |
+          npm ci --omit=dev --ignore-scripts
+          for t in test/test-*.js; do
+            case "$t" in
+              test/test-drive.js|test/test-icones.js) continue ;;
+            esac
+            echo "== $t"
+            node "$t"
+          done
