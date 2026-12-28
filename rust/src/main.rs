@@ -85,7 +85,7 @@ fn instalar_winfsp(engine: &Engine) -> bool {
     let msi = engine.winfsp_msi.clone();
     if !msi.exists() { return false; }
     engine.log("Installing WinFsp (drive component). Confirm the Windows prompt...");
-    let code = std::process::Command::new("msiexec")
+    let code = util::comando("msiexec")
         .args(["/i", &msi.to_string_lossy(), "/passive", "/norestart"])
         .status().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
     let ok = mount::winfsp_installed();
@@ -96,7 +96,7 @@ fn instalar_winfsp(engine: &Engine) -> bool {
 
 fn escolher_pasta(inicial: &str) -> Option<String> {
     let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Tele2Drive cache folder'; if ($env:T2D_START) { $d.SelectedPath = $env:T2D_START }; $r = $d.ShowDialog(); if ($r -eq 'OK') { Write-Output $d.SelectedPath }";
-    let out = std::process::Command::new("powershell.exe")
+    let out = util::comando("powershell.exe")
         .args(["-NoProfile", "-STA", "-Command", script])
         .env("T2D_START", inicial)
         .output().ok()?;
@@ -228,12 +228,18 @@ fn main() {
         rt.handle().clone(),
     );
 
-    let window = WindowBuilder::new()
+    let icon = renderer_assets::window_icon();
+    let mut builder = WindowBuilder::new()
         .with_title("Tele2Drive")
         .with_inner_size(LogicalSize::new(1040.0, 700.0))
         .with_min_inner_size(LogicalSize::new(760.0, 540.0))
-        .build(&event_loop)
-        .expect("window");
+        .with_window_icon(icon.clone());
+    #[cfg(windows)]
+    {
+        use tao::platform::windows::WindowBuilderExtWindows;
+        builder = builder.with_taskbar_icon(icon);
+    }
+    let window = builder.build(&event_loop).expect("window");
 
     let ipc_engine = engine.clone();
     let ipc_proxy = proxy.clone();
