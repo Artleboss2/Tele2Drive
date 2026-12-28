@@ -734,7 +734,6 @@ pub struct BotCriado {
     pub id: i64,
     pub username: String,
     pub token: String,
-    pub user_hash: i64,
 }
 
 /// Creates a new bot with @BotFather from the main account (no phone number needed).
@@ -788,10 +787,37 @@ pub async fn criar_bot(dono: &TgClient, nome: &str, resetar_conversa: bool) -> R
         if let Ok(x) = resolver_usuario(dono, &username, true).await { achou = Some(x); break; }
         tokio::time::sleep(std::time::Duration::from_millis(700)).await;
     }
-    let Some((id, user_hash)) = achou else {
+    let Some((id, _hash)) = achou else {
         return Err(format!("BotFather created @{} but Telegram does not list it yet. Try again in a minute, or delete it in @BotFather.", username));
     };
-    Ok(BotCriado { id, username, token, user_hash })
+    Ok(BotCriado { id, username, token })
+}
+
+/// Reads the main account's chat with @BotFather and returns the bot tokens found in it, oldest
+/// first, as (bot id from the token, username from its t.me link when present, token). Used to
+/// get helper bots that already exist (for example from an earlier try) back into the pool
+/// without creating new ones.
+pub async fn tokens_no_botfather(dono: &TgClient, limite: usize) -> Result<Vec<(i64, Option<String>, String)>, String> {
+    let bf = botfather_peer(dono).await?;
+    let mut out: Vec<(i64, Option<String>, String)> = Vec::new();
+    let mut vistos = std::collections::HashSet::new();
+    let mut it = dono.client.iter_messages(bf).limit(limite);
+    while let Some(m) = it.next().await.map_err(|e| traduz(&e.to_string()))? {
+        if m.outgoing() { continue; }
+        let texto = m.text();
+        let Some(tok) = token_do_bot(texto) else { continue; };
+        let Some(id) = tok.split(':').next().and_then(|a| a.parse::<i64>().ok()) else { continue; };
+        if vistos.insert(tok.clone()) { out.push((id, username_do_link(texto), tok)); }
+    }
+    out.reverse();
+    Ok(out)
+}
+
+/// Extracts the username from the first "t.me/<username>" link in a BotFather message.
+fn username_do_link(texto: &str) -> Option<String> {
+    let i = texto.find("t.me/")?;
+    let nome: String = texto[i + 5..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+    if nome.is_empty() { None } else { Some(nome) }
 }
 
 /// Gives a bot account the right to post in the owner's channel (bots cannot join as members).
@@ -836,16 +862,20 @@ pub async fn garantir_bot_admin(dono: &TgClient, info: &ChannelInfo, worker: &Tg
     Ok((w_hash.to_string(), bhash))
 }
 
-/// Signs a helper bot in with its token and saves its session. Returns the connection and its
-/// update queue, so the caller can read the channel access hash from the first channel update.
-pub async fn bot_entrar(sess: Arc<FileSession>, api_id: i32, api_hash: String, token: &str) -> Result<(TgClient, TgUser, mpsc::Receiver<UpdatesLike>), String> {
+/// Signs a helper bot in with its token and saves its session. Returns the connection, its user
+/// details, its username and its update queue, so the caller can read the channel access hash
+/// from the first channel update.
+pub async fn bot_entrar(sess: Arc<FileSession>, api_id: i32, api_hash: String, token: &str) -> Result<(TgClient, TgUser, mpsc::Receiver<UpdatesLike>, String), String> {
     let (tg, updates) = conectar_com_updates(sess, api_id, api_hash.clone());
     match tg.client.bot_sign_in(token, &api_hash).await {
         Ok(_) => {
             tg.session.persist();
-            match get_me(&tg).await {
-                Ok(me) => Ok((tg, me, updates)),
-                Err(e) => { tg.client.disconnect(); Err(e) }
+            match tg.client.get_me().await {
+                Ok(u) => {
+                    let username = u.username().unwrap_or("").to_string();
+                    Ok((tg, user_info(&u), updates, username))
+                }
+                Err(e) => { tg.client.disconnect(); Err(traduz(&e.to_string())) }
             }
         }
         Err(e) => { tg.client.disconnect(); Err(traduz(&e.to_string())) }
