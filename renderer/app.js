@@ -42,14 +42,53 @@ function toast(msg, erro) {
   clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.add('oculto'), erro ? 7000 : 3500);
 }
 
+const IPC_TIMEOUTS = {
+  sincronizar: 3600000,
+  poolCriarBots: 1200000,
+  poolImportarBots: 1200000,
+  instalarWinfsp: 900000,
+  escolherPastaCache: 900000,
+  sair: 600000,
+  backup: 600000,
+  montar: 180000,
+  desmontar: 300000,
+  salvarOpcoes: 180000,
+  conversas: 120000,
+  validarChaveApi: 90000,
+};
+const mensagemErro = (e) => (e && e.message) ? e.message : String(e || 'Unknown error');
+function chamarApi(fn, args) {
+  return new Promise((resolve, reject) => {
+    if (!api || typeof api[fn] !== 'function') { reject(new Error('This action is not available in this version.')); return; }
+    let settled = false;
+    let timer = null;
+    const finish = (ok, value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (ok) resolve(value); else reject(value);
+    };
+    timer = setTimeout(() => finish(false, new Error('The program did not answer in time. Try again.')), IPC_TIMEOUTS[fn] || 60000);
+    try {
+      Promise.resolve(api[fn](...args)).then((v) => finish(true, v), (e) => finish(false, e));
+    } catch (e) { finish(false, e); }
+  });
+}
+function mostrarErro(msg, erroEl) {
+  toast(msg, true);
+  if (erroEl) { erroEl.textContent = msg; erroEl.classList.remove('oculto'); }
+}
 async function chamar(botao, fn, ...args) {
   if (botao) botao.disabled = true;
   const erroEl = botao && botao.closest('.cartao') ? botao.closest('.cartao').querySelector('.erro-inline') : null;
   if (erroEl) erroEl.classList.add('oculto');
   try {
-    const r = await api[fn](...args);
-    if (!r.ok) { toast(r.error, true); if (erroEl) { erroEl.textContent = r.error; erroEl.classList.remove('oculto'); } return null; }
+    const r = await chamarApi(fn, args);
+    if (!r || !r.ok) { mostrarErro((r && r.error) || 'The program did not answer correctly. Try again.', erroEl); return null; }
     return r.data === undefined ? true : r.data;
+  } catch (e) {
+    mostrarErro(mensagemErro(e), erroEl);
+    return null;
   } finally { if (botao) botao.disabled = false; }
 }
 
@@ -94,7 +133,7 @@ function render(s) {
     if (s.qr) { $('qrImg').src = s.qr.dataUrl; $('qrCarregando').classList.add('oculto'); }
     else { $('qrImg').removeAttribute('src'); $('qrCarregando').classList.remove('oculto'); }
     // QR Code starts by itself, no clicking needed
-    if (s.hasApi && !formChave && aba === 'qr' && s.status === 'desconectado' && !qrPedido) { qrPedido = true; api.qrIniciar(); }
+    if (s.hasApi && !formChave && aba === 'qr' && s.status === 'desconectado' && !qrPedido) { qrPedido = true; chamar(null, 'qrIniciar'); }
     if (s.status === 'aguardando-qr') qrPedido = true;
   } else {
     qrPedido = false;
@@ -145,7 +184,7 @@ function render(s) {
       const pct = a.total ? Math.min(100, (a.done / a.total) * 100) : 0;
       const el = document.createElement('div');
       el.className = 'item';
-      el.innerHTML = `<span class="tipo"></span><span class="nome"></span><span class="medida"></span>${a.cancelavel ? '<button class="sec cancelar">Cancel</button>' : '<span></span>'}<div class="barra"><i style="width:${pct.toFixed(1)}%"></i></div>`;
+      el.innerHTML = `<span class="tipo"></span><span class="nome"></span><span class="medida"></span>${a.cancelavel ? '<button class="sec cancelar">Cancel</button>' : '<span></span>'}<progress class="barra-prog" max="100" value="${pct.toFixed(1)}" aria-label="Progress"></progress>`;
       el.children[0].textContent = a.type;
       el.children[1].textContent = a.name;
       const { vel, eta } = medir(a);
@@ -186,7 +225,7 @@ $('tel').addEventListener('input', previa);
 document.querySelectorAll('.aba').forEach((b) => b.addEventListener('click', () => {
   aba = b.dataset.aba;
   document.querySelectorAll('.aba').forEach((x) => x.classList.toggle('ativo', x === b));
-  if (aba === 'tel') { api.qrCancelar(); setTimeout(() => $('tel').focus(), 50); }
+  if (aba === 'tel') { chamar(null, 'qrCancelar'); setTimeout(() => $('tel').focus(), 50); }
   else qrPedido = false; // generates the QR again
   if (estado) render(estado);
 }));
@@ -214,11 +253,11 @@ $('btMontar').onclick = async () => {
   toast('Mounting the drive...');
   if (await chamar($('btMontar'), 'montar', $('letra').value)) toast('Drive mounted! Open File Explorer.');
 };
-$('btAbrir').onclick = () => api.abrirUnidade();
-$('btOutraConta').onclick = () => { qrPedido = false; api.pararReconexao(); };
+$('btAbrir').onclick = () => chamar(null, 'abrirUnidade');
+$('btOutraConta').onclick = () => { qrPedido = false; chamar(null, 'pararReconexao'); };
 $('btWinfsp').onclick = async () => { toast('Installing WinFsp... confirm the Windows prompt.'); if (await chamar($('btWinfsp'), 'instalarWinfsp')) toast('WinFsp installed! The drive now accepts files of any size.'); };
 $('btDesmontar').onclick = () => chamar($('btDesmontar'), 'desmontar');
-$('letra').addEventListener('focus', () => api.letras());
+$('letra').addEventListener('focus', () => chamar(null, 'letras'));
 
 let pastaCacheEscolhida; // undefined = unchanged; '' = default
 const modoEscolhido = () => (document.querySelector('input[name=modoEnvio]:checked') || {}).value || 'direto';
@@ -285,21 +324,13 @@ async function salvarChave(idEl, hashEl, botao, primeiraVez) {
   const hash = $(hashEl).value.trim();
   if (!id || !hash) return toast('Fill in both api_id and api_hash.', true);
   if (!primeiraVez && !confirm('Save this app key? If you are signed in, you will be signed out and will have to scan the QR code again.')) return;
-  const cartao = $(idEl).closest('.cartao');
-  const erroEl = cartao && cartao.querySelector('.erro-inline');
-  if (erroEl) erroEl.classList.add('oculto');
   const rotulo = botao && botao.textContent;
   if (primeiraVez && botao) { botao.disabled = true; botao.textContent = 'Checking with Telegram...'; }
   try {
     if (primeiraVez) {
       // Ask Telegram first: a wrong key would otherwise leave the user staring at a QR code
       // that never loads, with no hint about what is wrong.
-      const r = await api.validarChaveApi(id, hash);
-      if (!r.ok) {
-        if (erroEl) { erroEl.textContent = r.error; erroEl.classList.remove('oculto'); }
-        toast(r.error, true);
-        return;
-      }
+      if (!(await chamar(botao, 'validarChaveApi', id, hash))) return;
     }
     if (await chamar(botao, 'salvarChaveApi', id, hash)) {
       $(idEl).value = ''; $(hashEl).value = '';
@@ -484,7 +515,7 @@ $('btCifraTrocar').onclick = async () => {
   if (await chamar($('btCifraTrocar'), 'cifraTrocar', $('cifraAtual').value, $('cifraNova1').value)) { limpaSenhas(); toast('Password changed.'); }
 };
 $('btBackup').onclick = async () => { if (await chamar($('btBackup'), 'backup')) toast('Index saved to the channel.'); };
-$('btDados').onclick = () => api.abrirDados();
+$('btDados').onclick = () => chamar(null, 'abrirDados');
 $('btLimparPrevias').onclick = async () => { if (await chamar($('btLimparPrevias'), 'limparPrevias')) toast('Read cache cleared.'); };
 $('btSair').onclick = async () => {
   if (!confirm('Sign out? The drive will be unmounted. The files stay in the Telegram channel.')) return;
@@ -499,7 +530,11 @@ function renderSync(sy) {
   const st = $('syncStatus');
   if (sy.rodando) {
     const p = sy.progresso;
-    st.textContent = p ? `Syncing "${p.conversa}"... ${p.vistos} checked, ${p.novos} new` : 'Syncing...';
+    if (p) {
+      const total = Number(p.total) || 0;
+      const feito = Math.max(0, Number(p.feito) || 0);
+      st.textContent = total > 0 ? `Syncing chat ${Math.min(feito + 1, total)} of ${total}: "${p.conversa || ''}"` : `Syncing "${p.conversa || ''}"...`;
+    } else st.textContent = 'Syncing...';
   } else if (sy.ultimo) st.textContent = `Last sync: ${quando(sy.ultimo)} · ${sy.marcadas} chat(s) selected`;
   else st.textContent = sy.marcadas ? `${sy.marcadas} chat(s) selected. Click Sync now.` : 'Not synced yet. Select the chats below and click Sync now.';
   $('syncBarra').classList.toggle('oculto', !sy.rodando);
@@ -603,7 +638,7 @@ api.aoMudarEstado(render);
 chamar(null, 'estado').then((s) => s && render(s));
 
 // --- newer version banner --------------------------------------------------------------------
-// The main process asks GitHub at most once a day and answers with { disponivel, versao, url }.
+// The main process asks GitHub at most once an hour and answers with { disponivel, versao, url }.
 // Nothing is downloaded automatically: the user gets a link to the release page.
 function mostrarAtualizacao(r) {
   const caixa = $('avisoAtualizacao');
@@ -626,7 +661,8 @@ $('btIgnorarAtualizacao').onclick = async () => {
   caixa.classList.add('oculto');
   if (versao) await chamar(null, 'ignorarAtualizacao', versao);
 };
-checarAtualizacao();
+checarAtualizacao().catch((e) => toast(mensagemErro(e), true));
+window.addEventListener('unhandledrejection', (e) => { toast(mensagemErro(e.reason), true); });
 
 // Used by build/verify-login-flow.js, which loads this page in a hidden window.
 export { render, salvarChave, checarAtualizacao };

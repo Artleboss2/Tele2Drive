@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.11.1%20beta-2AABEE?style=for-the-badge" alt="Version 0.11.1 beta">
+  <img src="https://img.shields.io/badge/version-0.15.0%20beta-2AABEE?style=for-the-badge" alt="Version 0.15.0 beta">
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-2B2B2B?style=for-the-badge&logo=windows" alt="Windows 10 and 11">
   <img src="https://img.shields.io/badge/UI-English-3DFF9A?style=for-the-badge" alt="English UI">
 </p>
@@ -85,16 +85,17 @@ your PC", click **More info › Run anyway** (the program has no paid code-signi
 - **Files of any size:** split into parts of up to 2 GB without you noticing.
 - **Move, rename and copy without re-uploading anything:** only the index changes.
 - **Import what is already in Telegram:** pull files from Saved Messages, groups and channels,
-  organised into Photos, Videos, Music, Documents, Programs, Archives and Other, using no extra
-  space.
+  organised into Photos, Videos, Music, Documents, Programs, Archives and Other. Imported files
+  may be copied into the drive and use extra space.
 - **Folders = private channels:** each folder created on the drive becomes a private channel, and
   each private channel created on your phone becomes a folder. Works both ways, renaming included.
 - **Several computers:** sign in with the same account on another PC and the drive looks the same;
   changes are merged instead of one PC overwriting the other.
 - **Fast icons and thumbnails:** a load cache (size of your choice, from off up to 10 GB) plus
   background pre-loading of thumbnails for photos, videos, PDFs, documents and program icons.
-- **System tray:** closing the window does not unmount anything; the app keeps running quietly.
-- **Update notice:** once a day the app asks GitHub whether a newer release exists and shows a
+- **Closing the window:** closing the app unmounts the drive and stops background uploads and
+  sync. Start it again to mount the drive.
+- **Update notice:** once an hour the app asks GitHub whether a newer release exists and shows a
   banner with a link to it. Nothing is downloaded or installed automatically.
 - **Log file** (`registro.log` inside the data folder) for troubleshooting.
 
