@@ -10,6 +10,8 @@ const engine = fs.readFileSync(path.join(root, 'src', 'engine.js'), 'utf8');
 const main = fs.readFileSync(path.join(root, 'main.js'), 'utf8');
 const preload = fs.readFileSync(path.join(root, 'preload.js'), 'utf8');
 const stub = fs.readFileSync(path.join(root, 'build', 'stub-preload.js'), 'utf8');
+const readme = fs.readFileSync(path.join(root, 'README.md'), 'utf8');
+const css = fs.readFileSync(path.join(root, 'renderer', 'style.css'), 'utf8');
 
 const htmlIds = new Set([...html.matchAll(/\sid="([^"]+)"/g)].map((m) => m[1]));
 const used = new Set([...js.matchAll(/\$\('([^']+)'\)/g)].map((m) => m[1]));
@@ -40,6 +42,17 @@ const checks = {
   'update link restricted': /url\.startsWith\(`https:\/\/github\.com\/\$\{atualizacao\.REPO\}\/releases\//.test(main),
   'no youtube link': !/youtube|YT_URL|abrirLink/i.test(main + js + html),
   'footer credit': /Modified by <b>dimzfrantic<\/b> · Based on Xerife TeleDisco/.test(html),
+  // UI error-state, CSP, progress and docs checks (F-44, F-47)
+  'CSP has no unsafe-inline': /style-src 'self'/.test(html) && !/unsafe-inline/.test(html),
+  'CSP blocks plugins/forms': /object-src 'none'/.test(html) && /base-uri 'none'/.test(html) && /form-action 'none'/.test(html),
+  'no inline style attributes': !/\sstyle=/.test(html + js),
+  'activity uses progress element': js.includes('<progress class="barra-prog"') && css.includes('.barra-prog'),
+  'sync progress uses engine fields': !/p\.vistos|p\.novos/.test(js) && /p\.feito/.test(js) && /p\.total/.test(js),
+  'IPC calls have timeout and catch': /IPC_TIMEOUTS/.test(js) && /chamarApi\(/.test(js) && /setTimeout\(/.test(js) && /catch \(e\)/.test(js),
+  'version badges current': /id="versaoApp">v0\.15\.0</.test(html) && /version-0\.15\.0/.test(readme),
+  'docs match close and update behavior': /Closing the window/.test(readme) && /unmounts the drive/.test(readme) && /once an hour/.test(readme) && !/System tray:\*\*/.test(readme),
+  'no tray promise in autostart label': !/minimized to the tray/.test(html),
+  'import extra space documented': /use extra space/.test(readme) && /use extra space/.test(html),
 };
 let bad = 0;
 for (const [k, v] of Object.entries(checks)) { console.log((v ? 'ok   ' : 'FAIL ') + k); if (!v) bad++; }
