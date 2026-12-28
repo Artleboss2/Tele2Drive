@@ -15,7 +15,7 @@ use grammers_session::types::PeerRef;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -58,6 +58,15 @@ pub struct Engine {
     pub on_logged_in: Mutex<Box<dyn Fn() + Send + Sync>>,
     pub rt: tokio::runtime::Handle,
     pub login_lock: tokio::sync::Mutex<()>,
+    // account pool (extra accounts that upload to the same channel with their own Balanced pace)
+    pub pool_workers: Mutex<Vec<Arc<crate::pool::PoolWorker>>>,
+    pub pool_errors: Mutex<HashMap<String, String>>,
+    pub pool_next: AtomicUsize,
+    pub pool_login: tokio::sync::Mutex<Option<crate::pool::PoolLogin>>,
+    pub pool_login_ui: Mutex<Value>,
+    pub pool_pacer_main: Arc<Pacer>,
+    pub pool_gate_main: Arc<FloodGate>,
+    pub pool_main_busy: Arc<tokio::sync::Semaphore>,
 }
 
 fn humanizar_info(enabled: bool, level: &str) -> Value {
@@ -84,6 +93,9 @@ impl Engine {
         let hum_level = config.str("humanizarRitmo").unwrap_or_else(|| "balanced".into());
         let pacer = Pacer::new(hum_on, &hum_level, mklog(log_lines.clone()));
         let gate = FloodGate::new(mklog(log_lines.clone()));
+        // pool uploads always use the Balanced pace, one pacer per account
+        let pool_pacer_main = Pacer::new(true, "balanced", mklog(log_lines.clone()));
+        let pool_gate_main = FloodGate::new(mklog(log_lines.clone()));
         let mounter = Arc::new(Mounter::new(rclone_path.clone(), data_dir.join("cache"), mklog(log_lines.clone())));
         let rt_spawn = rt.clone();
         let eng = Arc::new(Engine {
@@ -97,7 +109,10 @@ impl Engine {
             previas: Mutex::new(None), log_lines, letters: Mutex::new(Vec::new()), cifra_key: Mutex::new(None),
             sync_rodando: AtomicBool::new(false), sync_prog: Mutex::new(None), backup_busy: AtomicBool::new(false),
             backup_pendente: Mutex::new(0), fila_rclone: Mutex::new(Vec::new()), timers_gen: AtomicU64::new(0), ultima_busca: Mutex::new(0), ultima_auto: Mutex::new(0),
-            index_tx: tx, emit_cb, erro_cb, on_logged_in: Mutex::new(Box::new(|| {})), rt, login_lock: tokio::sync::Mutex::new(())
+            index_tx: tx, emit_cb, erro_cb, on_logged_in: Mutex::new(Box::new(|| {})), rt, login_lock: tokio::sync::Mutex::new(()),
+            pool_workers: Mutex::new(Vec::new()), pool_errors: Mutex::new(HashMap::new()), pool_next: AtomicUsize::new(0),
+            pool_login: tokio::sync::Mutex::new(None), pool_login_ui: Mutex::new(Value::Null),
+            pool_pacer_main, pool_gate_main, pool_main_busy: Arc::new(tokio::sync::Semaphore::new(1)),
         });
         // debounce index save (400 ms) and mark the channel backup as needed
         let e2 = eng.clone();
@@ -281,7 +296,22 @@ impl Engine {
         match &part.chat { Some(c) => telegram::peer_ref_de_chat(c), None => self.default_peer() }
     }
 
+    /// Starts an upload. With the account pool active, the next account in the rotation sends it
+    /// (each account keeps its own Balanced pace); otherwise the main account sends it normally.
     pub fn tg_novo_envio(&self, nome: String, tam: usize, rep: Option<(PeerRef, Chat)>, chave: Option<[u8; 32]>, cancel: Arc<AtomicBool>, on_progress: Box<dyn Fn(i64) + Send + Sync>) -> Result<Envio, String> {
+        if rep.is_none() {
+            let workers = self.pool_ativas();
+            if !workers.is_empty() {
+                let idx = self.pool_next.fetch_add(1, Ordering::SeqCst) % workers.len();
+                let w = &workers[idx];
+                return Envio::novo(w.tg.client.clone(), w.pacer.clone(), w.gate.clone(), w.peer, nome, tam, chave, cancel, on_progress);
+            }
+        }
+        self.tg_novo_envio_main(nome, tam, rep, chave, cancel, on_progress)
+    }
+
+    /// Upload with the main account and the pace chosen in Options (used as fallback).
+    pub fn tg_novo_envio_main(&self, nome: String, tam: usize, rep: Option<(PeerRef, Chat)>, chave: Option<[u8; 32]>, cancel: Arc<AtomicBool>, on_progress: Box<dyn Fn(i64) + Send + Sync>) -> Result<Envio, String> {
         let peer = match &rep { Some((pr, _)) => *pr, None => self.default_peer().ok_or("Not signed in / channel missing")? };
         let tg = self.tg_handle_block().ok_or("Not signed in")?;
         Envio::novo(tg.client, self.pacer.clone(), self.gate.clone(), peer, nome, tam, chave, cancel, on_progress)
@@ -388,6 +418,7 @@ impl Engine {
             "sync": self.sync_info(),
             "previas": previas,
             "miniaturas": { "ligado": mini_ligado, "atual": Value::Null, "cache": 0 },
+            "pool": self.pool_estado(),
             "variante": if cfg!(feature = "public") { "public" } else { "personal" },
             "versao": config::app_version(),
         })
@@ -530,6 +561,11 @@ impl Engine {
         self.start_server().await?;
         self.start_timers();
         self.emit();
+        // connect the extra accounts of the pool in the background (does not delay the mount)
+        {
+            let e = self.clone();
+            self.rt.spawn(async move { e.pool_iniciar().await; });
+        }
         let cb = &*self.on_logged_in.lock().unwrap();
         cb();
         Ok(())
@@ -1104,7 +1140,6 @@ impl Engine {
             self.log(&format!("Syncing {} chat(s)...", chats.len()));
             self.emit();
             let tg = self.tg.lock().await.clone().ok_or("Not signed in")?;
-            let default_peer = self.default_peer().ok_or("Channel missing")?;
             let mut importados = 0i64;
             for (idx, (key, c)) in chats.iter().enumerate() {
                 *self.sync_prog.lock().unwrap() = Some(json!({ "conversa": c.get("title").and_then(|v| v.as_str()).unwrap_or(key), "feito": idx, "total": chats.len() }));
@@ -1140,7 +1175,7 @@ impl Engine {
                     let (dest, _) = { let ix = self.index.lock().unwrap(); let d = ix.free_path(&format!("{}/{}", dest_dir, nome)); (d, ()) };
                     let tgname = if info.name.is_empty() { base_of(&dest) } else { info.name.clone() };
                     let cancel = Arc::new(AtomicBool::new(false));
-                    let mut env = Envio::novo(tg.client.clone(), self.pacer.clone(), self.gate.clone(), default_peer, tgname, bytes.len(), None, cancel, Box::new(|_| {}))?;
+                    let mut env = self.tg_novo_envio(tgname, bytes.len(), None, None, cancel, Box::new(|_| {}))?;
                     for ch in bytes.chunks(telegram::UP_PARTE) { env.escrever(ch).await?; }
                     let caption = format!("📁 {}", dest);
                     if let Ok(r) = env.concluir(&caption).await {
@@ -1177,6 +1212,7 @@ impl Engine {
 
     // ---------- logout / shutdown ----------
     pub async fn logout(self: &Arc<Self>) -> Result<(), String> {
+        self.pool_parar(true).await;
         self.shutdown().await;
         if let Some(tg) = self.tg.lock().await.clone() { telegram::sair(&tg).await; }
         *self.tg.lock().await = None;
@@ -1193,6 +1229,13 @@ impl Engine {
 
     pub async fn shutdown(self: &Arc<Self>) {
         self.parar_timers();
+        // finish pending pool work without removing the accounts: sessions stay for the next start
+        {
+            let pend = self.pool_login.lock().await.take();
+            if let Some(l) = pend { l.tg.client.disconnect(); let _ = std::fs::remove_file(&l.tmp_file); }
+            let ws: Vec<Arc<crate::pool::PoolWorker>> = self.pool_workers.lock().unwrap().clone();
+            for w in ws { w.tg.session.persist(); }
+        }
         let _ = self.mounter.unmount().await;
         if !self.backup_busy.load(Ordering::SeqCst) && self.default_peer().is_some() && self.tg.try_lock().map(|g| g.is_some()).unwrap_or(false) {
             if *self.backup_pendente.lock().unwrap() > 0 { let _ = self.backup_now().await; }
