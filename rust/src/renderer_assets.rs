@@ -18,7 +18,7 @@ pub fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
 
 /// Decodes the embedded PNG logo into the icon of the native window (title bar, taskbar, Alt-Tab).
 pub fn window_icon() -> Option<tao::window::Icon> {
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(ICON_PNG));
+    let decoder = png::Decoder::new(std::io::Cursor::new(ICON_PNG));
     let mut reader = decoder.read_info().ok()?;
     let mut buf = vec![0u8; reader.output_buffer_size()?];
     let info = reader.next_frame(&mut buf).ok()?;
