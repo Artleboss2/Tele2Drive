@@ -225,6 +225,28 @@ pub fn cmp_ver(a: &str, b: &str) -> i32 {
     }
 }
 
+/// Free bytes available to the current user on the drive that contains `path` (None if unknown).
+pub fn espaco_livre(path: &std::path::Path) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetDiskFreeSpaceExW(lpDirectoryName: *const u16, lpFreeBytesAvailable: *mut u64, lpTotalNumberOfBytes: *mut u64, lpTotalNumberOfFreeBytes: *mut u64) -> i32;
+        }
+        let mut w: Vec<u16> = path.as_os_str().encode_wide().collect();
+        w.push(0);
+        let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
+        let ok = unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut avail, &mut total, &mut free) };
+        if ok != 0 { Some(avail) } else { None }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 /// Creates a child process command that never opens a console window on Windows.
 pub fn comando(programa: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     let mut cmd = std::process::Command::new(programa);
