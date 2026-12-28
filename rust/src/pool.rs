@@ -95,6 +95,22 @@ fn telefone_com_mais(p: &str) -> String {
     if p.is_empty() || p.starts_with('+') { p.to_string() } else { format!("+{}", p) }
 }
 
+/// How a helper bot is being added: freshly created with @BotFather, or found in the existing
+/// @BotFather chat.
+enum BotModo {
+    /// A bot just created with @BotFather: it must be this exact bot.
+    Criar { id: i64, username: String },
+    /// A token found in the @BotFather chat: only Tele2Drive helper bots are taken.
+    Recuperar,
+}
+
+/// Names Tele2Drive gives to helper bots: "t2d_" + 8 hex characters + "_bot".
+fn eh_helper_bot(username: &str) -> bool {
+    username.strip_prefix("t2d_").and_then(|r| r.strip_suffix("_bot"))
+        .map(|m| m.len() == 8 && m.chars().all(|c| c.is_ascii_hexdigit()))
+        .unwrap_or(false)
+}
+
 impl Engine {
     pub fn pool_cfg(&self) -> (bool, Vec<PoolAccount>) {
         self.cfg(|c| {
@@ -369,7 +385,7 @@ impl Engine {
         if self.pool_bots_criando.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             return Err("Helper accounts are already being created. Wait for it to finish.".into());
         }
-        *self.pool_bots_prog.lock().unwrap() = json!({ "feito": 0, "total": n });
+        *self.pool_bots_prog.lock().unwrap() = json!({ "feito": 0, "total": n, "modo": "criar" });
         *self.pool_bots_aviso.lock().unwrap() = String::new();
         self.log(&format!("Account pool: creating {} helper account(s) with @BotFather...", n));
         self.emit();
@@ -389,17 +405,101 @@ impl Engine {
     }
 
     async fn pool_criar_bots_executar(self: &Arc<Self>, total: usize) -> Result<usize, (usize, String)> {
+        let main_id = self.user.lock().unwrap().as_ref().map(|u| u.id).unwrap_or(0);
         let mut feito = 0usize;
         for i in 0..total {
+            if !self.pool_mesma_conta(main_id) {
+                return Err((feito, "You signed out. Helper creation stopped.".into()));
+            }
             match self.pool_criar_um_bot(i == 0).await {
                 Ok(()) => {
                     feito += 1;
-                    *self.pool_bots_prog.lock().unwrap() = json!({ "feito": feito, "total": total });
+                    *self.pool_bots_prog.lock().unwrap() = json!({ "feito": feito, "total": total, "modo": "criar" });
                     self.emit();
                     if i + 1 < total { tokio::time::sleep(std::time::Duration::from_millis(1800)).await; }
                 }
                 Err(e) => return Err((feito, e)),
             }
+        }
+        Ok(feito)
+    }
+
+    /// Adds helper bots that already exist in @BotFather (for example from an earlier try) to
+    /// the pool, without creating new bots. Works even while @BotFather asks to wait before the
+    /// next new bot. Progress shows in `pool_estado` like helper creation does.
+    pub async fn pool_importar_bots(self: &Arc<Self>) -> Result<Value, String> {
+        if self.tg_handle_block().is_none() || self.canal_info().is_none() {
+            return Err("Sign in with the main account first.".into());
+        }
+        if self.api_key().is_none() { return Err("No Telegram app key. Enter your api_id and api_hash first.".into()); }
+        let (_, contas) = self.pool_cfg();
+        let restante = POOL_MAX.saturating_sub(1 + contas.len());
+        if restante == 0 {
+            return Err(format!("You already have {} accounts connected (the main account counts as one). Remove one first.", POOL_MAX));
+        }
+        if self.pool_bots_criando.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+            return Err("Helper accounts are already being processed. Wait for it to finish.".into());
+        }
+        *self.pool_bots_prog.lock().unwrap() = json!({ "feito": 0, "total": 0, "modo": "importar" });
+        *self.pool_bots_aviso.lock().unwrap() = String::new();
+        self.log("Account pool: looking for existing helper bots in @BotFather...");
+        self.emit();
+        let e = self.clone();
+        self.rt.spawn(async move {
+            let aviso = match e.pool_importar_bots_executar(restante).await {
+                Ok(0) => "No new helper bots were found in @BotFather.".to_string(),
+                Ok(q) => format!("{} helper account(s) added from @BotFather and ready.", q),
+                Err((q, msg)) => if q > 0 { format!("Added {} helper account(s) from @BotFather. {}", q, msg) } else { msg },
+            };
+            *e.pool_bots_aviso.lock().unwrap() = aviso.clone();
+            e.log(&format!("Account pool: {}", aviso));
+            e.pool_bots_criando.store(false, Ordering::SeqCst);
+            *e.pool_bots_prog.lock().unwrap() = Value::Null;
+            e.emit();
+        });
+        Ok(self.pool_estado())
+    }
+
+    async fn pool_importar_bots_executar(self: &Arc<Self>, restante: usize) -> Result<usize, (usize, String)> {
+        let Some(main_tg) = self.tg_handle_block() else { return Err((0, "Sign in with the main account first.".into())); };
+        let Some(ch) = self.canal_info() else { return Err((0, "The storage channel is missing. Sign in again with the main account.".into())); };
+        let Some((api_id, api_hash)) = self.api_key() else { return Err((0, "No Telegram app key. Enter your api_id and api_hash first.".into())); };
+        let main_id = self.user.lock().unwrap().as_ref().map(|u| u.id).unwrap_or(0);
+        let tokens = match telegram::tokens_no_botfather(&main_tg, 600).await {
+            Ok(t) => t,
+            Err(e) => return Err((0, format!("Could not read the @BotFather chat: {}", e))),
+        };
+        let (_, contas) = self.pool_cfg();
+        let ids: Vec<String> = contas.iter().map(|c| c.id.clone()).collect();
+        // Tokens whose BotFather message names a Tele2Drive helper bot are tried first; tokens
+        // without a t.me link are checked after sign in. Other bots are skipped before any login.
+        let candidatos: Vec<(i64, String)> = tokens.into_iter()
+            .filter(|(id, _, _)| !ids.contains(&id.to_string()))
+            .filter(|(_, uname, _)| uname.as_deref().map(eh_helper_bot).unwrap_or(true))
+            .map(|(id, _, tok)| (id, tok))
+            .collect();
+        if candidatos.is_empty() { return Ok(0); }
+        let total = candidatos.len().min(restante);
+        *self.pool_bots_prog.lock().unwrap() = json!({ "feito": 0, "total": total, "modo": "importar" });
+        self.emit();
+        let mut feito = 0usize;
+        for (_tok_id, token) in candidatos {
+            if feito >= restante { break; }
+            if !self.pool_mesma_conta(main_id) {
+                return Err((feito, "You signed out. Helper import stopped.".into()));
+            }
+            *self.pool_bots_prog.lock().unwrap() = json!({ "feito": feito, "total": total, "modo": "importar" });
+            self.emit();
+            let numero = { let (_, cs) = self.pool_cfg(); self.pool_proximo_numero(&cs) };
+            let nome = format!("Tele2Drive helper {}", numero);
+            match self.pool_instalar_bot(&main_tg, &ch, api_id, &api_hash, &token, nome, BotModo::Recuperar, main_id).await {
+                Ok(true) => { feito += 1; }
+                Ok(false) => {}
+                Err(e) => return Err((feito, e)),
+            }
+            *self.pool_bots_prog.lock().unwrap() = json!({ "feito": feito, "total": total, "modo": "importar" });
+            self.emit();
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
         }
         Ok(feito)
     }
@@ -410,57 +510,100 @@ impl Engine {
         let _ = std::fs::remove_file(dest.with_extension("json.tmp"));
     }
 
-    /// Takes a helper bot back out of the channel when its creation could not finish, and logs
-    /// it if Telegram does not confirm.
-    async fn pool_tirar_bot(&self, main: &TgClient, ch: &ChannelInfo, bot: &telegram::BotCriado) {
-        if let Err(e) = telegram::remover_do_canal(main, ch, bot.id, bot.user_hash).await {
-            self.log(&format!("Account pool: could not remove the helper @{} from the channel: {}", bot.username, e));
+    /// Next free "Tele2Drive helper N" number, so helpers keep counting after recovery or removal.
+    fn pool_proximo_numero(&self, contas: &[PoolAccount]) -> usize {
+        contas.iter()
+            .filter_map(|c| c.name.strip_prefix("Tele2Drive helper ").and_then(|n| n.trim().parse::<usize>().ok()))
+            .max()
+            .unwrap_or(0) + 1
+    }
+
+    /// True while the main account that started a helper job is still signed in.
+    fn pool_mesma_conta(&self, main_id: i64) -> bool {
+        main_id != 0 && self.user.lock().unwrap().as_ref().map(|u| u.id) == Some(main_id)
+    }
+
+    /// Releases a bot sign-in that is not going into the pool: deletes its session file and
+    /// closes its connection.
+    fn pool_soltar_bot(&self, dest: &std::path::Path, b_tg: &TgClient, updates: tokio::sync::mpsc::Receiver<grammers_session::updates::UpdatesLike>) {
+        self.pool_apagar_sessao(dest);
+        b_tg.client.disconnect();
+        drop(updates);
+    }
+
+    /// Takes a helper bot back out of the channel when its setup could not finish, and logs it
+    /// if Telegram does not confirm.
+    async fn pool_tirar_bot(&self, main: &TgClient, ch: &ChannelInfo, bot_id: i64, user_hash: i64, username: &str) {
+        if let Err(e) = telegram::remover_do_canal(main, ch, bot_id, user_hash).await {
+            self.log(&format!("Account pool: could not remove the helper @{} from the channel: {}", username, e));
         }
     }
 
-    async fn pool_criar_um_bot(self: &Arc<Self>, primeiro: bool) -> Result<(), String> {
-        let Some(main_tg) = self.tg_handle_block() else { return Err("Sign in with the main account first.".into()); };
-        let Some(ch) = self.canal_info() else { return Err("The storage channel is missing. Sign in again with the main account.".into()); };
-        let Some((api_id, api_hash)) = self.api_key() else { return Err("No Telegram app key. Enter your api_id and api_hash first.".into()); };
-        let numero = { let (_, contas) = self.pool_cfg(); contas.len() + 1 };
-        let nome = format!("Tele2Drive helper {}", numero);
-        let criado = telegram::criar_bot(&main_tg, &nome, primeiro).await?;
-        let falha = |e: String| -> String { format!("@{} is not in the pool: {}", criado.username, e) };
-        if let Err(e) = telegram::admin_bot(&main_tg, &ch, criado.id, criado.user_hash).await {
-            return Err(falha(format!("Telegram did not accept it as a channel admin ({})", e)));
-        }
+    /// Signs a helper bot in with its token, gives it post rights in the channel, saves its
+    /// session and puts it in the pool. Used for new bots (`BotModo::Criar`) and for helper bots
+    /// found in @BotFather (`BotModo::Recuperar`). Returns Ok(false) when a recovered token is
+    /// skipped: it belongs to a bot that is not a Tele2Drive helper, or it is no longer valid.
+    async fn pool_instalar_bot(self: &Arc<Self>, main_tg: &TgClient, ch: &ChannelInfo, api_id: i32, api_hash: &str, token: &str, nome: String, modo: BotModo, main_id: i64) -> Result<bool, String> {
+        // The bot id is the part of the token before ':', so the session file already gets its
+        // final name. It is removed again if the bot is skipped or cannot finish.
+        let tok_id: i64 = token.split(':').next().and_then(|a| a.parse::<i64>().ok()).unwrap_or(0);
+        if tok_id == 0 || self.pool_cfg().1.iter().any(|c| c.id == tok_id.to_string()) { return Ok(false); }
         let _ = std::fs::create_dir_all(self.pool_dir());
-        let dest = self.pool_session_path(&criado.id.to_string());
+        let dest = self.pool_session_path(&tok_id.to_string());
         self.pool_apagar_sessao(&dest);
         let sess = telegram::FileSession::load(dest.clone());
-        let (b_tg, me, mut updates) = match telegram::bot_entrar(sess, api_id, api_hash, &criado.token).await {
+        let (b_tg, me, mut updates, uname) = match telegram::bot_entrar(sess, api_id, api_hash.to_string(), token).await {
             Ok(x) => x,
             Err(e) => {
                 self.pool_apagar_sessao(&dest);
-                self.pool_tirar_bot(&main_tg, &ch, &criado).await;
-                return Err(falha(format!("its sign in failed ({})", e)));
+                return match modo {
+                    BotModo::Recuperar => Ok(false), // deleted bot or revoked token: skip it
+                    BotModo::Criar { username, .. } => Err(format!("@{} is not in the pool: its sign in failed ({}). You can delete it in @BotFather if you do not want it.", username, e)),
+                };
             }
         };
+        let username = uname.trim().trim_start_matches('@').to_string();
+        let bot_id = me.id;
+        let confere = match &modo {
+            BotModo::Criar { id, username: esperado } => bot_id == tok_id && bot_id == *id && username.eq_ignore_ascii_case(esperado),
+            BotModo::Recuperar => bot_id == tok_id && eh_helper_bot(&username),
+        };
+        if !confere {
+            self.pool_soltar_bot(&dest, &b_tg, updates);
+            return match modo {
+                BotModo::Recuperar => Ok(false), // another bot in the chat, not a Tele2Drive helper
+                BotModo::Criar { username: esperado, .. } => Err(format!("@{} is not in the pool: Telegram returned another bot for this token. You can delete it in @BotFather if you do not want it.", esperado)),
+            };
+        }
+        let falha = |e: String| -> String { format!("@{} is not in the pool: {}. You can delete it in @BotFather if you do not want it.", username, e) };
+        // The main account needs the bot's user hash to make it a channel admin.
+        let (uid, u_hash) = match telegram::resolver_usuario(main_tg, &username, true).await {
+            Ok((id, h)) if id == bot_id => (id, h),
+            _ => {
+                self.pool_soltar_bot(&dest, &b_tg, updates);
+                return Err(falha("Telegram did not find the bot username".into()));
+            }
+        };
+        if let Err(e) = telegram::admin_bot(main_tg, ch, uid, u_hash).await {
+            self.pool_soltar_bot(&dest, &b_tg, updates);
+            return Err(falha(format!("Telegram did not accept it as a channel admin ({})", e)));
+        }
         let Ok(channel_id) = ch.id.parse::<i64>() else {
-            self.pool_apagar_sessao(&dest);
-            b_tg.client.disconnect();
-            drop(updates);
-            self.pool_tirar_bot(&main_tg, &ch, &criado).await;
+            self.pool_soltar_bot(&dest, &b_tg, updates);
+            self.pool_tirar_bot(main_tg, ch, bot_id, u_hash, &username).await;
             return Err(falha("the channel id is not valid".into()));
         };
-        if me.id != criado.id {
-            self.pool_apagar_sessao(&dest);
-            b_tg.client.disconnect();
-            drop(updates);
-            self.pool_tirar_bot(&main_tg, &ch, &criado).await;
-            return Err(falha("Telegram returned another account for this token".into()));
+        if !self.pool_mesma_conta(main_id) {
+            self.pool_soltar_bot(&dest, &b_tg, updates);
+            self.pool_tirar_bot(main_tg, ch, bot_id, u_hash, &username).await;
+            return Err("You signed out. Helper creation stopped.".into());
         }
         // Bots have no dialog list, so the channel access hash comes from an update carrying the
         // channel: the one Telegram sends when the bot becomes an admin, or (when that one does
         // not arrive) from a tiny temporary post in the channel that is deleted right after.
         let mut w_hash = telegram::esperar_hash_do_canal(&mut updates, channel_id, std::time::Duration::from_secs(6)).await;
         if w_hash.is_none() {
-            match telegram::cutucar_canal(&main_tg, &ch).await {
+            match telegram::cutucar_canal(main_tg, ch).await {
                 Ok(apagou) => {
                     w_hash = telegram::esperar_hash_do_canal(&mut updates, channel_id, std::time::Duration::from_secs(10)).await;
                     if !apagou {
@@ -473,30 +616,44 @@ impl Engine {
             }
         }
         let Some(w_hash) = w_hash else {
-            self.pool_apagar_sessao(&dest);
-            b_tg.client.disconnect();
-            drop(updates);
-            self.pool_tirar_bot(&main_tg, &ch, &criado).await;
+            self.pool_soltar_bot(&dest, &b_tg, updates);
+            self.pool_tirar_bot(main_tg, ch, bot_id, u_hash, &username).await;
             return Err(falha("Telegram did not show the channel to it".into()));
         };
+        if !self.pool_mesma_conta(main_id) {
+            self.pool_soltar_bot(&dest, &b_tg, updates);
+            self.pool_tirar_bot(main_tg, ch, bot_id, u_hash, &username).await;
+            return Err("You signed out. Helper creation stopped.".into());
+        }
         telegram::drenar_updates(updates);
         telegram::cache_channel_hash(&b_tg, channel_id, w_hash).await;
         b_tg.session.persist();
         let meta = PoolAccount {
-            id: criado.id.to_string(),
+            id: bot_id.to_string(),
             name: nome,
             phone: String::new(),
             bot: true,
-            username: criado.username.clone(),
-            user_id: criado.id,
-            user_hash: criado.user_hash,
+            username: username.clone(),
+            user_id: bot_id,
+            user_hash: u_hash,
             channel_hash: w_hash.to_string(),
             added_at: now_ms(),
         };
-        let worker = match self.pool_criar_worker(&meta, b_tg) {
+        let worker = match self.pool_criar_worker(&meta, b_tg.clone()) {
             Ok(w) => w,
-            Err(e) => { self.pool_apagar_sessao(&dest); return Err(falha(e)); }
+            Err(e) => {
+                self.pool_apagar_sessao(&dest);
+                b_tg.client.disconnect();
+                self.pool_tirar_bot(main_tg, ch, bot_id, u_hash, &username).await;
+                return Err(falha(e));
+            }
         };
+        if !self.pool_mesma_conta(main_id) {
+            self.pool_apagar_sessao(&dest);
+            worker.tg.client.disconnect();
+            self.pool_tirar_bot(main_tg, ch, bot_id, u_hash, &username).await;
+            return Err("You signed out. Helper creation stopped.".into());
+        }
         let (_, mut contas) = self.pool_cfg();
         contas.retain(|c| c.id != meta.id);
         contas.push(meta.clone());
@@ -505,7 +662,19 @@ impl Engine {
         self.pool_errors.lock().unwrap().remove(&meta.id);
         self.log(&format!("Account pool: helper account ready: {} (@{}).", meta.name, meta.username));
         self.emit();
-        Ok(())
+        Ok(true)
+    }
+
+    async fn pool_criar_um_bot(self: &Arc<Self>, primeiro: bool) -> Result<(), String> {
+        let Some(main_tg) = self.tg_handle_block() else { return Err("Sign in with the main account first.".into()); };
+        let Some(ch) = self.canal_info() else { return Err("The storage channel is missing. Sign in again with the main account.".into()); };
+        let Some((api_id, api_hash)) = self.api_key() else { return Err("No Telegram app key. Enter your api_id and api_hash first.".into()); };
+        let main_id = self.user.lock().unwrap().as_ref().map(|u| u.id).unwrap_or(0);
+        let numero = { let (_, contas) = self.pool_cfg(); self.pool_proximo_numero(&contas) };
+        let nome = format!("Tele2Drive helper {}", numero);
+        let criado = telegram::criar_bot(&main_tg, &nome, primeiro).await?;
+        let modo = BotModo::Criar { id: criado.id, username: criado.username.clone() };
+        self.pool_instalar_bot(&main_tg, &ch, api_id, &api_hash, &criado.token, nome, modo, main_id).await.map(|_| ())
     }
 
     // ---------- adding an account ----------
