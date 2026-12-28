@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Tele2Drive</title>
 <link rel="stylesheet" href="style.css">
@@ -92,7 +92,7 @@
       <div class="disco-info">
         <h1 id="discoTitulo">Tele2Drive</h1>
         <p id="discoSub" class="sub">Unmounted</p>
-        <div class="barra"><i style="width:2%"></i></div>
+        <div class="barra"><i class="cheio-2"></i></div>
         <small id="discoUso">∞ free</small>
       </div>
       <div class="disco-acoes">
@@ -122,7 +122,7 @@
 
   <section id="telaSync" class="tela oculto">
     <h1>Sync</h1>
-    <p class="sub">Brings into the drive the files you already have on Telegram, organized into folders. Nothing is re-uploaded and no extra space is used.</p>
+    <p class="sub">Brings into the drive the files you already have on Telegram, organized into folders. Imported files may be copied into the drive and use extra space.</p>
     <div class="cartao">
       <h2>How it looks in the drive</h2>
       <p class="dica caminho">Tele2Drive\Telegram\<b>Chat name</b>\Photos · Videos · Music · Documents · Programs · Archives · Other</p>
@@ -173,7 +173,7 @@
     <h1>Options</h1>
     <div class="cartao">
       <label class="chave"><input type="checkbox" id="optAutoMount"> Mount the drive automatically on startup</label>
-      <label class="chave"><input type="checkbox" id="optAutoStart"> Start with Windows (minimized to the tray)</label>
+      <label class="chave"><input type="checkbox" id="optAutoStart"> Start with Windows</label>
       <label>Drive name (shown in File Explorer)<input id="optDriveName" type="text" maxlength="32" placeholder="Tele2Drive"></label>
       <p class="dica">Saving a new name remounts the drive. It does not rename the Telegram channel. Needs WinFsp.</p>
       <h2>How copies go to Telegram</h2>
@@ -311,7 +311,7 @@
 
 <footer class="rodape">
   <span>Modified by <b>dimzfrantic</b> · Based on Xerife TeleDisco</span>
-  <span id="versaoApp">v0.11.1</span>
+  <span id="versaoApp">v0.15.0</span>
 </footer>
 <script type="module" src="app.js"></script>
 </body>
