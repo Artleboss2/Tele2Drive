@@ -103,7 +103,7 @@ class IndexStore {
     clearTimeout(this._saveTimer);
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
     const tmp = this.file + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(this.toJSON()));
+    fs.writeFileSync(tmp, JSON.stringify(this.toJSON()), { mode: 0o600 });
     fs.renameSync(tmp, this.file);
   }
 
