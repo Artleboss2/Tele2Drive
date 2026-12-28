@@ -372,7 +372,7 @@ function renderPool(p, user) {
     const eu = user ? (user.name || user.phone) : '';
     linha('Main account' + (eu ? ` — ${eu}` : ''), 'always in use', 'pool-ok');
     for (const c of contas) {
-      const nome = (c.name || c.phone || c.id) + (c.name && c.phone ? ` (${c.phone})` : '');
+      const nome = (c.name || c.phone || c.id) + (c.username ? ` (@${c.username})` : (c.name && c.phone ? ` (${c.phone})` : ''));
       linha(nome, c.pronto ? 'ready' : (c.erro || 'connecting...'), c.pronto ? 'pool-ok' : (c.erro ? 'pool-erro' : ''), c.id);
     }
   }
@@ -384,6 +384,25 @@ function renderPool(p, user) {
   $('poolAviso').classList.toggle('oculto', !cheio);
   if (cheio) $('poolAviso').textContent = `Limit reached: ${max} accounts connected. Remove one to add another.`;
   if (login) $('poolTelEnviado').textContent = login.phone || '';
+  const criando = p.criando;
+  const restantes = Math.max(0, max - total);
+  $('poolBoxBots').classList.toggle('oculto', !!login || cheio || !!criando);
+  const qtd = $('poolBotsQtd');
+  if (restantes > 0) {
+    qtd.max = String(restantes);
+    if (document.activeElement !== qtd) qtd.value = String(Math.min(restantes, 5));
+  }
+  $('btPoolCriarBots').disabled = !!criando;
+  const avisoEl = $('poolBotsEstado');
+  let avisoTxt = '';
+  if (criando) {
+    const atual = Math.min((criando.feito || 0) + 1, criando.total || 1);
+    avisoTxt = `Creating helper account ${atual} of ${criando.total || 1} with @BotFather... This takes a few seconds for each one.`;
+  } else if (p.botsAviso) {
+    avisoTxt = p.botsAviso;
+  }
+  avisoEl.textContent = avisoTxt;
+  avisoEl.classList.toggle('oculto', !avisoTxt);
 }
 $('optPoolAtivo').onchange = async () => {
   const ativo = $('optPoolAtivo').checked;
@@ -393,6 +412,14 @@ $('optPoolAtivo').onchange = async () => {
 $('btPoolCodigo').onclick = async () => {
   const r = await chamar($('btPoolCodigo'), 'poolEnviarCodigo', $('poolTel').value);
   if (r) { $('poolCod').value = ''; setTimeout(() => $('poolCod').focus(), 50); }
+  recarregarEstado();
+};
+$('btPoolCriarBots').onclick = async () => {
+  const q = $('poolBotsQtd');
+  const n = Math.max(1, Math.min(Math.floor(Number(q.value)) || 1, Number(q.max) || 19));
+  q.value = String(n);
+  const r = await chamar($('btPoolCriarBots'), 'poolCriarBots', n);
+  if (r) toast('Creating helper accounts with @BotFather...');
   recarregarEstado();
 };
 $('btPoolEntrar').onclick = async () => {
