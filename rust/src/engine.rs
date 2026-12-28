@@ -48,6 +48,7 @@ pub struct Engine {
     pub sync_prog: Mutex<Option<Value>>,
     pub backup_busy: AtomicBool,
     pub backup_pendente: Mutex<i64>,
+    pub fila_rclone: Mutex<Vec<Value>>,
     pub timers_gen: AtomicU64,
     pub ultima_busca: Mutex<i64>,
     pub ultima_auto: Mutex<i64>,
@@ -95,16 +96,17 @@ impl Engine {
             mounter, server: Mutex::new(None), token: Mutex::new(String::new()), pacer, gate,
             previas: Mutex::new(None), log_lines, letters: Mutex::new(Vec::new()), cifra_key: Mutex::new(None),
             sync_rodando: AtomicBool::new(false), sync_prog: Mutex::new(None), backup_busy: AtomicBool::new(false),
-            backup_pendente: Mutex::new(0), timers_gen: AtomicU64::new(0), ultima_busca: Mutex::new(0), ultima_auto: Mutex::new(0),
+            backup_pendente: Mutex::new(0), fila_rclone: Mutex::new(Vec::new()), timers_gen: AtomicU64::new(0), ultima_busca: Mutex::new(0), ultima_auto: Mutex::new(0),
             index_tx: tx, emit_cb, erro_cb, on_logged_in: Mutex::new(Box::new(|| {})), rt, login_lock: tokio::sync::Mutex::new(())
         });
-        // debounce index save (400 ms) and mark backup needed
+        // debounce index save (400 ms) and mark the channel backup as needed
         let e2 = eng.clone();
         rt_spawn.spawn(async move {
             while rx.recv().await.is_some() {
                 tokio::time::sleep(std::time::Duration::from_millis(400)).await;
                 while rx.try_recv().is_ok() {}
                 e2.index.lock().unwrap().save_now();
+                e2.iniciar_backup_agendado();
             }
         });
         eng
@@ -286,13 +288,13 @@ impl Engine {
     }
 
     pub async fn tg_ler_trecho(&self, part: &Part, offset: u64) -> Result<Vec<u8>, String> {
-        let chave = format!("{}:{}", crate::util::tag_parte_chat(&part.chat, part.msg_id), "");
+        let chave = format!("{}@{}", crate::util::tag_parte_chat(&part.chat, part.msg_id), offset);
         if let Some(pv) = self.previas.lock().unwrap().clone() {
             if let Some(b) = pv.ler(&chave, offset) { return Ok(b); }
         }
         let tg = self.tg.lock().await.clone().ok_or("Not signed in")?;
         let peer = self.peer_para_parte(part).ok_or("Unknown chat for this part")?;
-        let enc = telegram::ler_trecho(&tg, &peer, part).await?;
+        let enc = telegram::ler_trecho(&tg, &peer, part, offset).await?;
         let out = match &part.cx {
             Some(iv) => {
                 let k = *self.cifra_key.lock().unwrap();
@@ -342,10 +344,16 @@ impl Engine {
     // ---------- state ----------
     pub fn state(&self) -> Value {
         let st = self.index.lock().unwrap().stats();
-                let activity = {
+                let mut activity = {
             let dav = self.server.lock().unwrap().clone();
             webdav::activity_list(&dav, None)
         };
+        for q in self.fila_rclone.lock().unwrap().iter() {
+            if q.get("uploading").and_then(|v| v.as_bool()).unwrap_or(false) { continue; }
+            let name = q.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if name.is_empty() { continue; }
+            activity.push(json!({ "id": format!("rc:{}", name), "type": "enviando", "name": name, "done": 0, "total": q.get("size").and_then(|v| v.as_i64()).unwrap_or(0), "started": Value::Null, "cancelavel": true }));
+        }
         let log: Vec<String> = self.log_lines.lock().unwrap().iter().cloned().collect();
         let mounted = self.mounter.current_letter().map(|l| json!({ "letter": l.to_string(), "mode": self.mounter.current_mode().unwrap_or_else(|| "rclone".into()) }));
         let channel = self.cfg(|c| c.map.get("channel").and_then(|v| v.get("title")).and_then(|t| t.as_str()).map(|t| json!({ "title": t })));
@@ -454,6 +462,7 @@ impl Engine {
         if self.qr_ativo.swap(true, Ordering::SeqCst) { return; }
         let r: Result<(), String> = async {
             let tg = self.novo_cliente().await?;
+            if !self.qr_ativo.load(Ordering::SeqCst) { return Ok(()); }
             self.set_status("aguardando-qr");
             let mut ultimo_url = String::new();
             loop {
@@ -502,6 +511,7 @@ impl Engine {
     pub async fn after_login(self: &Arc<Self>, me: TgUser) -> Result<(), String> {
         let tg = self.tg.lock().await.clone().ok_or("Not connected")?;
         tg.session.persist();
+        self.cfg_set(|c| { c.set("session_marker", "grammers"); });
         *self.user.lock().unwrap() = Some(me.clone());
         self.log(&format!("Signed in as {}", if me.name.is_empty() { &me.phone } else { &me.name }));
         let saved = self.cfg(|c| {
@@ -526,7 +536,7 @@ impl Engine {
     }
 
     pub async fn resume(self: &Arc<Self>) {
-        let tem = self.api_key().is_some() && self.data_dir.join("session.json").exists();
+        let tem = self.api_key().is_some() && self.cfg(|c| c.str("session_marker").is_some()) && self.data_dir.join("session.json").exists();
         if !tem {
             self.log(&format!("No saved login (key: {}, session: {}). Showing login.", if self.api_key().is_some() { "ok" } else { "missing" }, if self.data_dir.join("session.json").exists() { "ok" } else { "empty" }));
             self.set_status("desconectado");
@@ -554,7 +564,7 @@ impl Engine {
                 }
                 Ok(None) => {
                     self.log("Telegram ended this session (removed under Devices?). Sign in again.");
-                    self.cfg_set(|c| { c.set("session", ""); });
+                    self.cfg_set(|c| { c.set("session", ""); c.remove("session_marker"); });
                     let _ = std::fs::remove_file(self.data_dir.join("session.json"));
                     self.set_status("desconectado");
                     return;
@@ -718,6 +728,30 @@ impl Engine {
         let gen = self.timers_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let eng = self.clone();
         let inicio = now_ms();
+        // rclone supervision: cached upload queue (shown in Transfers) and unexpected exit (every 2 s)
+        {
+            let e = self.clone();
+            let gen2 = gen;
+            self.rt.spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    if e.timers_gen.load(Ordering::SeqCst) != gen2 { break; }
+                    if e.mounter.current_mode().as_deref() == Some("rclone") {
+                        let q = e.mounter.fila_rclone();
+                        let mudou = { let mut cur = e.fila_rclone.lock().unwrap(); if *cur != q { *cur = q; true } else { false } };
+                        if mudou { e.emit(); }
+                        if e.mounter.checar_saida() {
+                            e.fila_rclone.lock().unwrap().clear();
+                            if e.status_atual() == "montado" { *e.status.lock().unwrap() = "conectado".into(); }
+                            e.log("The drive mount stopped unexpectedly (rclone exited). Mount it again.");
+                            e.emit();
+                        }
+                    } else if !e.fila_rclone.lock().unwrap().is_empty() {
+                        e.fila_rclone.lock().unwrap().clear();
+                    }
+                }
+            });
+        }
         self.rt.spawn(async move {
             let mut tick: u64 = 0;
             loop {
@@ -969,13 +1003,14 @@ impl Engine {
             let mut it = hhmm.split(':').map(|x| x.trim().parse::<i64>().unwrap_or(0));
             let h = it.next().unwrap_or(3); let m = it.next().unwrap_or(0);
             let now = now_ms();
-            // local time approximation using UTC offset unknown here: compute with chrono-free local offset via windows? use UTC + assume local ~ UTC? Use system local via `date` not available. Use UTC.
+            let off = crate::util::local_utc_offset_ms();
+            let now_l = now + off;
             let day = 24 * 3600 * 1000i64;
-            let secs = now / 1000;
+            let secs = now_l / 1000;
             let (_, _, _, hh, mm, ss) = crate::util::civil_from_unix(secs);
-            let mut alvo = now - ((hh as i64 * 3600 + mm as i64 * 60 + ss as i64) * 1000) + (h * 3600 + m * 60) * 1000;
-            if ultimo >= alvo || now - alvo > 6 * 3600 * 1000 { alvo += day; }
-            return Some(alvo);
+            let mut alvo_l = now_l - ((hh as i64 * 3600 + mm as i64 * 60 + ss as i64) * 1000) + (h * 3600 + m * 60) * 1000;
+            if ultimo + off >= alvo_l || now_l - alvo_l > 6 * 3600 * 1000 { alvo_l += day; }
+            return Some(alvo_l - off);
         }
         let base = ultimo + self.intervalo_sync() * 60 * 1000;
         Some(base.max(0))
@@ -1145,7 +1180,7 @@ impl Engine {
         self.shutdown().await;
         if let Some(tg) = self.tg.lock().await.clone() { telegram::sair(&tg).await; }
         *self.tg.lock().await = None;
-        self.cfg_set(|c| { c.set("session", ""); c.remove("channel"); c.remove("lastBackupMsgId"); c.set("chaveCifra", ""); c.set("cifrar", false); });
+        self.cfg_set(|c| { c.set("session", ""); c.remove("session_marker"); c.remove("channel"); c.remove("lastBackupMsgId"); c.set("chaveCifra", ""); c.set("cifrar", false); });
         *self.cifra_key.lock().unwrap() = None;
         let _ = std::fs::remove_file(self.data_dir.join("indice.json"));
         let _ = std::fs::remove_file(self.arq_base());
