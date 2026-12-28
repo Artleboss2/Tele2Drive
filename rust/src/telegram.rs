@@ -16,6 +16,8 @@ use grammers_session::updates::UpdatesLike;
 use grammers_session::{Session, SessionData};
 use tokio::sync::mpsc;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
@@ -30,7 +32,9 @@ pub const UP_PARTE: usize = 512 * 1024;
 pub const UP_GRANDE: usize = 10 * 1024 * 1024;
 pub const CHUNK: u64 = 1024 * 1024;
 
-// ---------- Session persisted as JSON next to config.json ----------
+// ---------- Session persisted next to config.json (DPAPI-encrypted blob) ----------
+const SESSION_MAGIC: &[u8] = b"T2D-SESSION-DPAPI-V1\n";
+
 #[derive(Serialize, Deserialize, Clone)]
 struct SessFile {
     home_dc: i32,
@@ -59,9 +63,44 @@ pub struct FileSession {
     write_lock: Mutex<()>,
 }
 
-fn ler_sessao(path: &std::path::Path) -> Option<SessFile> {
-    let txt = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str::<SessFile>(&txt).ok()
+fn ler_sessao_criptografada(raw: &[u8]) -> Option<SessFile> {
+    let enc = raw.strip_prefix(SESSION_MAGIC)?;
+    let plain = crate::config::dpapi_unprotect(enc).ok()?;
+    serde_json::from_slice::<SessFile>(&plain).ok()
+}
+
+fn sessao_criptografada_valida(raw: &[u8]) -> bool {
+    raw.starts_with(SESSION_MAGIC) && ler_sessao_criptografada(raw).is_some()
+}
+
+/// Reads a session file. The boolean is true for legacy plaintext JSON (migrated by `load`).
+fn ler_sessao(path: &std::path::Path) -> Option<(SessFile, bool)> {
+    let raw = std::fs::read(path).ok()?;
+    if raw.starts_with(SESSION_MAGIC) {
+        return ler_sessao_criptografada(&raw).map(|sf| (sf, false));
+    }
+    // Plain JSON from older versions: accept it only so `FileSession::load` can encrypt it.
+    serde_json::from_slice::<SessFile>(&raw).ok().map(|sf| (sf, true))
+}
+
+fn sessao_bak_de(path: &std::path::Path) -> PathBuf { path.with_extension("json.bak") }
+fn sessao_tmp_de(path: &std::path::Path) -> PathBuf { path.with_extension("json.tmp") }
+
+/// Removes a session file and every saved copy (main file, backup and temp). Used on logout,
+/// cancellation and failed sign-in so no encrypted or legacy plaintext session is left behind.
+pub fn apagar_sessao(path: &std::path::Path) {
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(sessao_bak_de(path));
+    let _ = std::fs::remove_file(sessao_tmp_de(path));
+}
+
+fn encriptar_sessao(sf: &SessFile) -> Option<Vec<u8>> {
+    let plain = serde_json::to_vec(sf).ok()?;
+    let enc = crate::config::dpapi_protect(&plain).ok()?;
+    let mut out = Vec::with_capacity(SESSION_MAGIC.len() + enc.len());
+    out.extend_from_slice(SESSION_MAGIC);
+    out.extend_from_slice(&enc);
+    Some(out)
 }
 
 fn gravar_sincrono(path: &std::path::Path, bytes: &[u8]) -> bool {
@@ -74,14 +113,19 @@ fn gravar_sincrono(path: &std::path::Path, bytes: &[u8]) -> bool {
 impl FileSession {
     pub fn load(path: PathBuf) -> Arc<FileSession> {
         let def = SessionData::default();
+        // A leftover temp file may still be plaintext from an older version: remove it first.
+        let _ = std::fs::remove_file(sessao_tmp_de(&path));
+        let mut recuperou = false;
+        let mut legado = false;
         // If the main file is missing or damaged (for example after the app was closed while
         // saving it), fall back to the last good copy kept in session.json.bak.
-        let mut recuperou = false;
-        let mut sf = ler_sessao(&path);
-        if sf.is_none() {
-            sf = ler_sessao(&path.with_extension("json.bak"));
-            recuperou = sf.is_some();
-        }
+        let sf = match ler_sessao(&path) {
+            Some((sf, old_plain)) => { legado = old_plain; Some(sf) }
+            None => match ler_sessao(&sessao_bak_de(&path)) {
+                Some((sf, old_plain)) => { recuperou = true; legado = old_plain; Some(sf) }
+                None => None,
+            },
+        };
         let mut data = SessData { home_dc: def.home_dc, dc_options: def.dc_options, peer_infos: HashMap::new(), updates_state: UpdatesState::default() };
         if let Some(sf) = sf {
             data.home_dc = sf.home_dc;
@@ -90,7 +134,13 @@ impl FileSession {
             data.updates_state = sf.updates_state;
         }
         let fs = Arc::new(FileSession { path, data: Mutex::new(data), write_lock: Mutex::new(()) });
-        if recuperou { fs.persist(); }
+        // Migrate old plaintext sessions, repair a missing/corrupt primary or an invalid backup,
+        // and re-encrypt a legacy plaintext .bak as soon as the session is opened.
+        let bak_invalido = match std::fs::read(sessao_bak_de(&fs.path)) {
+            Ok(raw) => !sessao_criptografada_valida(&raw),
+            Err(_) => false,
+        };
+        if recuperou || legado || bak_invalido { fs.persist(); }
         fs
     }
 
@@ -107,15 +157,32 @@ impl FileSession {
                 updates_state: d.updates_state.clone(),
             }
         };
-        let Ok(txt) = serde_json::to_string(&sf) else { return; };
-        let tmp = self.path.with_extension("json.tmp");
-        let bak = self.path.with_extension("json.bak");
-        if !gravar_sincrono(&tmp, txt.as_bytes()) { return; }
-        // Keep the previous good file as a backup before swapping in the new one.
-        if let Ok(antigo) = std::fs::read(&self.path) {
-            if serde_json::from_slice::<SessFile>(&antigo).is_ok() {
-                let _ = gravar_sincrono(&bak, &antigo);
+        // Encrypt before touching the disk: a failure here never falls back to plaintext.
+        let Some(novo) = encriptar_sessao(&sf) else { return; };
+        let tmp = sessao_tmp_de(&self.path);
+        let bak = sessao_bak_de(&self.path);
+        if !gravar_sincrono(&tmp, &novo) {
+            let _ = std::fs::remove_file(&tmp);
+            return;
+        }
+        // Keep the previous good encrypted file as a backup before swapping in the new one.
+        // Never copy a legacy plaintext file to .bak.
+        let antigo = std::fs::read(&self.path).ok().filter(|raw| sessao_criptografada_valida(raw));
+        let bak_valido = std::fs::read(&bak).ok().map(|raw| sessao_criptografada_valida(&raw)).unwrap_or(false);
+        match antigo {
+            Some(antigo) => {
+                if !gravar_sincrono(&bak, &antigo) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return;
+                }
             }
+            None if !bak_valido => {
+                if !gravar_sincrono(&bak, &novo) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return;
+                }
+            }
+            None => {}
         }
         if std::fs::rename(&tmp, &self.path).is_err() {
             let _ = std::fs::remove_file(&tmp);
@@ -291,8 +358,15 @@ pub async fn entrar_senha(tg: &TgClient, pw: PasswordToken, senha: &str) -> Resu
     }
 }
 
+/// Deletes a temporary session file (and its backup/temp copies) on every exit path.
+struct LimparSessaoAoSAIR(std::path::PathBuf);
+impl Drop for LimparSessaoAoSAIR {
+    fn drop(&mut self) { apagar_sessao(&self.0); }
+}
+
 /// Checks a user-supplied api_id/api_hash with Telegram (auth.exportLoginToken rejects a bad key).
 pub async fn validar_chave_online(api_id: i32, api_hash: &str, tmp_session: std::path::PathBuf) -> Result<(), String> {
+    let _limpar = LimparSessaoAoSAIR(tmp_session.clone());
     let sess = FileSession::load(tmp_session.clone());
     let tg = match tokio::time::timeout(std::time::Duration::from_secs(15), connect(sess, api_id, api_hash.to_string())).await {
         Ok(Ok(t)) => t,
@@ -313,7 +387,6 @@ pub async fn validar_chave_online(api_id: i32, api_hash: &str, tmp_session: std:
         Err(_) => Err("Could not reach Telegram to check the key: timeout".into()),
     };
     tg.client.disconnect();
-    let _ = std::fs::remove_file(&tmp_session);
     out
 }
 
@@ -1195,45 +1268,294 @@ pub async fn baixar_mensagem(tg: &TgClient, peer: &PeerRef, msg_id: i32) -> Resu
 }
 
 // ---------- Index backup inside the channel ----------
-pub async fn backup_index(tg: &TgClient, peer: PeerRef, json: &[u8], rev: i64, pacer: Arc<Pacer>, gate: Arc<FloodGate>) -> Result<i64, String> {
-    let cancel = Arc::new(AtomicBool::new(false));
-    let mut env = Envio::novo(tg.client.clone(), pacer, gate, peer, INDEX_FILE_NAME.to_string(), json.len(), None, cancel, Box::new(|_| {}))?;
-    for chunk in json.chunks(UP_PARTE) { env.escrever(chunk).await?; }
-    let r = env.concluir(&format!("{} index rev {}", CHANNEL_MARK, rev)).await?;
-    let _ = tg.client.pin_message(peer, r.msg_id as i32).await;
-    Ok(r.msg_id)
+// Index snapshots are a small authenticated envelope. Telegram only accepts posts made by the
+// signed-in main account with the exact v2 caption; helper bots and ordinary drive files named
+// `teledisco-indice.json` are rejected. Version 1 backups from older builds are read only when
+// posted by the main account with the old exact caption, then replaced by a v2 snapshot.
+const INDEX_ENVELOPE_VERSION: u32 = 2;
+pub const INDEX_MAX_BYTES: usize = 16 * 1024 * 1024;
+const INDEX_MAX_CANDIDATES_DOWNLOAD: usize = 20;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndiceRemoto {
+    pub msg_id: i64,
+    /// None means the newest valid snapshot is not newer than the caller's known message id.
+    pub payload: Option<Value>,
+    pub legacy: bool,
 }
 
-/// Finds the latest index backup in the channel (message id + bytes if newer than `conhecido`).
-pub async fn buscar_indice(tg: &TgClient, peer: PeerRef, conhecido: Option<i64>) -> Result<Option<(i64, Option<Vec<u8>>)>, String> {
-    let mut best: Option<(i32, Media)> = None;
-    // Recent channel timeline first (newest first): no server-side search indexing lag after upload.
-    let mut it = tg.client.iter_messages(peer).limit(30);
-    while let Some(m) = it.next().await.map_err(|e| e.to_string())? {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FormatoSnapshot {
+    Novo { rev: i64 },
+    Legado { rev: i64 },
+}
+
+impl FormatoSnapshot {
+    fn rev(self) -> i64 { match self { FormatoSnapshot::Novo { rev } | FormatoSnapshot::Legado { rev } => rev } }
+    fn legado(self) -> bool { matches!(self, FormatoSnapshot::Legado { .. }) }
+}
+
+#[derive(Clone, Debug)]
+struct CandidatoIndice {
+    msg_id: i64,
+    sender_id: Option<i64>,
+    caption: String,
+    file_name: Option<String>,
+    declared_size: Option<usize>,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    h.finalize().iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+/// Validates the outer snapshot payload before it is accepted from disk or Telegram. This is the
+/// basic shape check for F-02; stricter schema repair lives in the index layer.
+fn validar_payload_indice(payload: &Value) -> Result<i64, String> {
+    let obj = payload.as_object().ok_or("index payload is not a JSON object")?;
+    if obj.get("app").and_then(|v| v.as_str()) != Some("xerife-teledisco") {
+        return Err("index payload has an unexpected application id".into());
+    }
+    let rev = obj.get("rev").and_then(|v| v.as_i64()).ok_or("index payload has no revision")?;
+    if rev < 0 { return Err("index payload has a negative revision".into()); }
+    let nodes = obj.get("nodes").and_then(|v| v.as_array()).ok_or("index payload has no nodes array")?;
+    for n in nodes {
+        let node = n.as_object().ok_or("index node is not an object")?;
+        if !node.get("path").map(|p| p.is_string()).unwrap_or(false)
+            || !node.get("type").map(|t| t.is_string()).unwrap_or(false) {
+            return Err("index node is missing path or type".into());
+        }
+    }
+    Ok(rev)
+}
+
+/// Builds a versioned, checksummed snapshot. Keeping the payload in a separate field makes it
+/// possible to encrypt that field later without changing the envelope validation flow.
+pub fn criar_snapshot_indice(payload: &Value) -> Result<Vec<u8>, String> {
+    let rev = validar_payload_indice(payload)?;
+    let payload_bytes = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
+    let env = serde_json::json!({
+        "kind": "teledisco-index",
+        "version": INDEX_ENVELOPE_VERSION,
+        "app": "xerife-teledisco",
+        "rev": rev,
+        "savedAt": now_ms(),
+        "payloadSha256": sha256_hex(&payload_bytes),
+        "payloadSize": payload_bytes.len(),
+        "payload": payload,
+    });
+    let bytes = serde_json::to_vec(&env).map_err(|e| e.to_string())?;
+    if bytes.len() > INDEX_MAX_BYTES { return Err(format!("Index snapshot is too large ({} bytes).", bytes.len())); }
+    Ok(bytes)
+}
+
+/// Validates the caption, file name, declared size and main-account sender before any download.
+fn validar_cabecalho_index(
+    owner_id: i64,
+    sender_id: Option<i64>,
+    file_name: Option<&str>,
+    caption: &str,
+    declared_size: Option<usize>,
+) -> Result<FormatoSnapshot, String> {
+    if owner_id <= 0 { return Err("main account id is missing".into()); }
+    if file_name != Some(INDEX_FILE_NAME) { return Err("not an index snapshot file".into()); }
+    if sender_id != Some(owner_id) { return Err("index snapshot was not posted by the main account".into()); }
+    match declared_size {
+        Some(n) if n > 0 && n <= INDEX_MAX_BYTES => {}
+        Some(n) => return Err(format!("index snapshot declares an invalid size ({} bytes)", n)),
+        None => return Err("index snapshot has no declared size".into()),
+    }
+    let cap = caption.trim();
+    let v2_prefix = format!("{} index v2 rev ", CHANNEL_MARK);
+    let v1_prefix = format!("{} index rev ", CHANNEL_MARK);
+    let parse_rev = |s: &str| -> Result<i64, String> {
+        if s.is_empty() || !s.chars().all(|c| c.is_ascii_digit()) { return Err("index snapshot caption has no valid revision".into()); }
+        s.parse::<i64>().map_err(|_| "index snapshot caption revision is too large".into())
+    };
+    if let Some(rest) = cap.strip_prefix(&v2_prefix) {
+        return Ok(FormatoSnapshot::Novo { rev: parse_rev(rest)? });
+    }
+    if let Some(rest) = cap.strip_prefix(&v1_prefix) {
+        return Ok(FormatoSnapshot::Legado { rev: parse_rev(rest)? });
+    }
+    Err("index snapshot caption marker is missing or wrong".into())
+}
+
+fn decodificar_snapshot_com_limite(formato: FormatoSnapshot, bytes: &[u8], max: usize) -> Result<Value, String> {
+    if bytes.is_empty() { return Err("empty index snapshot".into()); }
+    if bytes.len() > max { return Err(format!("index snapshot is too large ({} bytes, limit {})", bytes.len(), max)); }
+    let v: Value = serde_json::from_slice(bytes).map_err(|e| format!("invalid index snapshot JSON: {}", e))?;
+    match formato {
+        FormatoSnapshot::Legado { rev } => {
+            let payload_rev = validar_payload_indice(&v)?;
+            if payload_rev != rev { return Err(format!("legacy index revision {} does not match caption {}", payload_rev, rev)); }
+            Ok(v)
+        }
+        FormatoSnapshot::Novo { rev } => {
+            let obj = v.as_object().ok_or("index envelope is not a JSON object")?;
+            if obj.get("kind").and_then(|x| x.as_str()) != Some("teledisco-index") { return Err("index envelope kind is wrong".into()); }
+            if obj.get("version").and_then(|x| x.as_u64()) != Some(INDEX_ENVELOPE_VERSION as u64) { return Err("unsupported index envelope version".into()); }
+            if obj.get("app").and_then(|x| x.as_str()) != Some("xerife-teledisco") { return Err("index envelope application id is wrong".into()); }
+            if obj.get("rev").and_then(|x| x.as_i64()) != Some(rev) { return Err("index envelope revision does not match caption".into()); }
+            let payload = obj.get("payload").ok_or("index envelope has no payload")?;
+            let payload_bytes = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
+            if obj.get("payloadSize").and_then(|x| x.as_u64()) != Some(payload_bytes.len() as u64) {
+                return Err("index envelope payload size does not match".into());
+            }
+            let expected_sha = obj.get("payloadSha256").and_then(|x| x.as_str()).ok_or("index envelope has no checksum")?;
+            if expected_sha.len() != 64 || !expected_sha.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err("index envelope checksum is malformed".into());
+            }
+            if !sha256_hex(&payload_bytes).eq_ignore_ascii_case(expected_sha) {
+                return Err("index envelope checksum does not match".into());
+            }
+            let payload_rev = validar_payload_indice(payload)?;
+            if payload_rev != rev { return Err("index payload revision does not match envelope".into()); }
+            Ok(payload.clone())
+        }
+    }
+}
+
+fn decodificar_snapshot(formato: FormatoSnapshot, bytes: &[u8]) -> Result<Value, String> {
+    decodificar_snapshot_com_limite(formato, bytes, INDEX_MAX_BYTES)
+}
+
+async fn baixar_midia_limitada(client: &Client, media: &Media, max: usize) -> Result<Vec<u8>, String> {
+    let mut it = client.iter_download(media).chunk_size(512 * 1024);
+    let mut out = Vec::new();
+    while let Some(b) = it.next().await.map_err(|e| e.to_string())? {
+        if out.len().saturating_add(b.len()) > max {
+            return Err(format!("index snapshot exceeds the {} byte limit", max));
+        }
+        out.extend_from_slice(&b);
+    }
+    if out.is_empty() { return Err("empty index snapshot".into()); }
+    Ok(out)
+}
+
+/// Picks the newest valid snapshot. Header-invalid posts (helpers, user files, wrong captions,
+/// wrong names, oversized declarations) are skipped. A newer snapshot that fails to download is a
+/// hard error so a backup can never treat an unreadable newer snapshot as "no changes".
+async fn selecionar_snapshot_index<F, Fut>(
+    owner_id: i64,
+    conhecido: Option<i64>,
+    mut candidatos: Vec<CandidatoIndice>,
+    mut baixar: F,
+) -> Result<Option<IndiceRemoto>, String>
+where
+    F: FnMut(i64) -> Fut,
+    Fut: Future<Output = Result<Vec<u8>, String>>,
+{
+    candidatos.sort_by(|a, b| b.msg_id.cmp(&a.msg_id));
+    candidatos.dedup_by_key(|c| c.msg_id);
+    let mut viu_indice = false;
+    let mut ultimo_erro = String::new();
+    let mut tentativas = 0usize;
+    for c in candidatos {
+        if c.file_name.as_deref() != Some(INDEX_FILE_NAME) { continue; }
+        viu_indice = true;
+        let formato = match validar_cabecalho_index(owner_id, c.sender_id, c.file_name.as_deref(), &c.caption, c.declared_size) {
+            Ok(f) => f,
+            Err(e) => { ultimo_erro = format!("message {}: {}", c.msg_id, e); continue; }
+        };
+        if let Some(k) = conhecido {
+            if c.msg_id <= k {
+                return Ok(Some(IndiceRemoto { msg_id: c.msg_id, payload: None, legacy: false }));
+            }
+        }
+        if tentativas >= INDEX_MAX_CANDIDATES_DOWNLOAD {
+            ultimo_erro = "too many invalid index candidates".into();
+            break;
+        }
+        tentativas += 1;
+        let bytes = match baixar(c.msg_id).await {
+            Ok(b) => b,
+            Err(e) => return Err(format!("could not download newer index snapshot {}: {}", c.msg_id, e)),
+        };
+        match decodificar_snapshot(formato, &bytes) {
+            Ok(payload) => return Ok(Some(IndiceRemoto { msg_id: c.msg_id, payload: Some(payload), legacy: formato.legado() })),
+            Err(e) => { ultimo_erro = format!("message {}: {}", c.msg_id, e); continue; }
+        }
+    }
+    if viu_indice {
+        Err(format!("No valid index snapshot found (last rejected: {}).", ultimo_erro))
+    } else {
+        Ok(None)
+    }
+}
+
+async fn ler_indice_por_id(tg: &TgClient, peer: PeerRef, owner_id: i64, msg_id: i64) -> Result<Value, String> {
+    let Ok(id32) = i32::try_from(msg_id) else { return Err("Invalid index message id.".into()) };
+    let msgs = tg.client.get_messages_by_id(peer, &[id32]).await.map_err(|e| e.to_string())?;
+    let Some(Some(m)) = msgs.into_iter().next() else { return Err("Index snapshot message was not found after upload.".into()) };
+    let Some(Media::Document(d)) = m.media() else { return Err("Index snapshot message has no document.".into()) };
+    let sender = m.sender_id().and_then(|p| p.bare_id());
+    let formato = validar_cabecalho_index(owner_id, sender, d.name(), m.text(), d.size())?;
+    if formato.legado() { return Err("Index read-back returned a legacy snapshot instead of v2.".into()); }
+    let bytes = baixar_midia_limitada(&tg.client, &Media::Document(d), INDEX_MAX_BYTES).await?;
+    decodificar_snapshot(formato, &bytes)
+}
+
+pub async fn backup_index(
+    tg: &TgClient,
+    peer: PeerRef,
+    owner_id: i64,
+    snapshot: &[u8],
+    rev: i64,
+    pacer: Arc<Pacer>,
+    gate: Arc<FloodGate>,
+) -> Result<i64, String> {
+    if owner_id <= 0 { return Err("Main account is not known yet.".into()); }
+    let expected = decodificar_snapshot(FormatoSnapshot::Novo { rev }, snapshot)?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut env = Envio::novo(tg.client.clone(), pacer, gate, peer, INDEX_FILE_NAME.to_string(), snapshot.len(), None, cancel, Box::new(|_| {}))?;
+    for chunk in snapshot.chunks(UP_PARTE) { env.escrever(chunk).await?; }
+    let r = env.concluir(&format!("{} index v2 rev {}", CHANNEL_MARK, rev)).await?;
+    // Read back and validate before the caller advances lastBackupMsgId or prunes old snapshots.
+    // A pin failure is not allowed to turn a verified upload into a failure.
+    let lido = ler_indice_por_id(tg, peer, owner_id, r.msg_id as i64).await?;
+    if lido != expected { return Err("Index read-back does not match the uploaded snapshot.".into()); }
+    let _ = tg.client.pin_message(peer, r.msg_id as i32).await;
+    Ok(r.msg_id as i64)
+}
+
+/// Finds the newest valid index backup in the channel. Helper posts and ordinary files with the
+/// same name are ignored. Legacy v1 backups are accepted only from the main account with the old
+/// exact caption. Network failures while downloading a header-valid newer candidate fail closed.
+pub async fn buscar_indice(tg: &TgClient, peer: PeerRef, owner_id: i64, conhecido: Option<i64>) -> Result<Option<IndiceRemoto>, String> {
+    let mut candidatos: Vec<CandidatoIndice> = Vec::new();
+    let mut midias: HashMap<i64, Media> = HashMap::new();
+    let mut push = |m: &grammers_client::message::Message| {
         if let Some(Media::Document(d)) = m.media() {
             if d.name() == Some(INDEX_FILE_NAME) {
-                best = Some((m.id(), Media::Document(d)));
-                break;
+                let id = m.id() as i64;
+                candidatos.push(CandidatoIndice {
+                    msg_id: id,
+                    sender_id: m.sender_id().and_then(|p| p.bare_id()),
+                    caption: m.text().to_string(),
+                    file_name: d.name().map(|s| s.to_string()),
+                    declared_size: d.size(),
+                });
+                midias.entry(id).or_insert(Media::Document(d));
             }
         }
-    }
-    // Older index message (after many uploads): ask Telegram to search the file name.
-    if best.is_none() {
-        let mut sit = tg.client.search_messages(peer).query(INDEX_FILE_NAME).limit(30);
-        while let Some(m) = sit.next().await.map_err(|e| e.to_string())? {
-            if let Some(Media::Document(d)) = m.media() {
-                if d.name() == Some(INDEX_FILE_NAME) && best.as_ref().map(|(id, _)| m.id() > *id).unwrap_or(true) {
-                    best = Some((m.id(), Media::Document(d)));
-                }
-            }
+    };
+    // Recent timeline first (no search-index lag), plus a file-name search for older snapshots.
+    let mut it = tg.client.iter_messages(peer).limit(30);
+    while let Some(m) = it.next().await.map_err(|e| e.to_string())? { push(&m); }
+    let mut sit = tg.client.search_messages(peer).query(INDEX_FILE_NAME).limit(30);
+    while let Some(m) = sit.next().await.map_err(|e| e.to_string())? { push(&m); }
+    let client = tg.client.clone();
+    let baixar = |msg_id: i64| {
+        let client = client.clone();
+        let midia = midias.get(&msg_id).cloned();
+        async move {
+            let midia = midia.ok_or_else(|| "index media is missing".to_string())?;
+            baixar_midia_limitada(&client, &midia, INDEX_MAX_BYTES).await
         }
-    }
-    let Some((msg_id, media)) = best else { return Ok(None) };
-    if let Some(k) = conhecido { if msg_id as i64 <= k { return Ok(Some((msg_id as i64, None))); } }
-    let mut dit = tg.client.iter_download(&media).chunk_size(512 * 1024);
-    let mut out = Vec::new();
-    while let Some(b) = dit.next().await.map_err(|e| e.to_string())? { out.extend_from_slice(&b); }
-    Ok(Some((msg_id as i64, Some(out))))
+    };
+    selecionar_snapshot_index(owner_id, conhecido, candidatos, baixar).await
 }
 
 pub async fn apagar_mensagens(tg: &TgClient, peer: PeerRef, ids: &[i64]) -> Result<(), String> {
@@ -1304,7 +1626,62 @@ pub fn info_midia(m: &grammers_client::message::Message) -> Option<MidiaInfo> {
 
 #[cfg(test)]
 mod pool_link_tests {
-    use super::{invite_hash, token_do_bot, FileSession};
+    use super::{apagar_sessao, invite_hash, token_do_bot, FileSession, SessFile, SESSION_MAGIC};
+    use grammers_session::types::{DcOption, UpdatesState};
+    use grammers_session::Session;
+    use std::path::{Path, PathBuf};
+
+    fn temp_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("t2d-sess-test-{}", crate::util::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn dc_fake(id: i32) -> DcOption {
+        let mut key = [0u8; 256];
+        for (i, b) in key.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(37).wrapping_add(11);
+        }
+        DcOption {
+            id,
+            ipv4: "127.0.0.1:443".parse().unwrap(),
+            ipv6: "[::1]:443".parse().unwrap(),
+            auth_key: Some(key),
+        }
+    }
+
+    fn hex(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{:02x}", b)).collect() }
+
+    fn contem_chave(bytes: &[u8], key: &[u8; 256]) -> bool {
+        if bytes.windows(key.len()).any(|w| w == key) { return true; }
+        let text = String::from_utf8_lossy(bytes).to_lowercase();
+        text.contains(&hex(key))
+    }
+
+    fn todos_os_arquivos(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            if e.path().is_file() { out.push((e.path(), std::fs::read(e.path()).unwrap())); }
+        }
+        out
+    }
+
+    fn sem_chave_em_disco(dir: &Path, key: &[u8; 256]) {
+        for (path, bytes) in todos_os_arquivos(dir) {
+            assert!(!contem_chave(&bytes, key), "key leaked in {}", path.display());
+        }
+    }
+
+    fn sessao_com(path: PathBuf, dc: &DcOption) -> std::sync::Arc<FileSession> {
+        let sess = FileSession::load(path);
+        {
+            let mut d = sess.data.lock().unwrap();
+            d.home_dc = dc.id;
+            d.dc_options.insert(dc.id, dc.clone());
+        }
+        sess.persist();
+        sess
+    }
 
     #[test]
     fn reads_private_channel_invite_links() {
@@ -1324,20 +1701,242 @@ mod pool_link_tests {
     }
 
     #[test]
-    fn session_recovers_from_backup_when_main_file_is_damaged() {
-        use grammers_session::Session;
-        let dir = std::env::temp_dir().join(format!("t2d-sess-test-{}", crate::util::rand_hex(5)));
-        std::fs::create_dir_all(&dir).unwrap();
+    fn sessions_are_dpapi_encrypted_and_round_trip() {
+        let dir = temp_dir();
         let path = dir.join("session.json");
-        let sess = FileSession::load(path.clone());
-        sess.persist(); // first good file
-        sess.persist(); // first good file becomes session.json.bak
-        assert!(path.with_extension("json.bak").exists());
+        let dc = dc_fake(7);
+        let key = dc.auth_key.unwrap();
+        let sess = sessao_com(path.clone(), &dc);
+        sess.persist();
+        assert!(std::fs::read(&path).unwrap().starts_with(SESSION_MAGIC));
+        for (p, bytes) in todos_os_arquivos(&dir) {
+            assert!(bytes.starts_with(SESSION_MAGIC), "unencrypted file {}", p.display());
+            assert!(!p.to_string_lossy().ends_with(".tmp"), "temp file left {}", p.display());
+        }
+        sem_chave_em_disco(&dir, &key);
+        let again = FileSession::load(path.clone());
+        assert_eq!(again.home_dc_id().unwrap(), dc.id);
+        assert_eq!(again.dc_option(dc.id).unwrap().unwrap(), dc);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_primary_falls_back_to_encrypted_backup() {
+        let dir = temp_dir();
+        let path = dir.join("session.json");
+        let dc1 = dc_fake(7);
+        let key1 = dc1.auth_key.unwrap();
+        let sess = sessao_com(path.clone(), &dc1);
+        let dc2 = dc_fake(8);
+        let key2 = dc2.auth_key.unwrap();
+        {
+            let mut d = sess.data.lock().unwrap();
+            d.home_dc = dc2.id;
+            d.dc_options.insert(dc2.id, dc2.clone());
+        }
+        sess.persist(); // primary has dc2, encrypted backup keeps dc1
+        assert!(std::fs::read(path.with_extension("json.bak")).unwrap().starts_with(SESSION_MAGIC));
         std::fs::write(&path, "{broken").unwrap();
         let again = FileSession::load(path.clone());
-        assert_eq!(again.home_dc_id().unwrap(), sess.home_dc_id().unwrap());
-        // the recovered copy replaces the damaged file
-        assert!(serde_json::from_str::<super::SessFile>(&std::fs::read_to_string(&path).unwrap()).is_ok());
+        assert_eq!(again.home_dc_id().unwrap(), dc1.id);
+        assert!(again.dc_option(dc2.id).unwrap().is_none());
+        assert_eq!(again.dc_option(dc1.id).unwrap().unwrap().auth_key, Some(key1));
+        assert!(std::fs::read(&path).unwrap().starts_with(SESSION_MAGIC));
+        sem_chave_em_disco(&dir, &key1);
+        sem_chave_em_disco(&dir, &key2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_plaintext_session_is_migrated_on_load() {
+        let dir = temp_dir();
+        let path = dir.join("session.json");
+        let bak = path.with_extension("json.bak");
+        let tmp = path.with_extension("json.tmp");
+        let dc = dc_fake(9);
+        let key = dc.auth_key.unwrap();
+        let sf = SessFile {
+            home_dc: dc.id,
+            dc_options: vec![dc.clone()],
+            peer_infos: Vec::new(),
+            updates_state: UpdatesState::default(),
+        };
+        let plain = serde_json::to_string(&sf).unwrap();
+        assert!(plain.to_lowercase().contains(&hex(&key)), "test setup should contain the auth key in hex");
+        std::fs::write(&path, &plain).unwrap();
+        std::fs::write(&bak, &plain).unwrap();
+        std::fs::write(&tmp, &plain).unwrap();
+        let sess = FileSession::load(path.clone());
+        assert_eq!(sess.home_dc_id().unwrap(), dc.id);
+        assert_eq!(sess.dc_option(dc.id).unwrap().unwrap().auth_key, Some(key));
+        assert!(!tmp.exists());
+        for (p, bytes) in todos_os_arquivos(&dir) {
+            assert!(bytes.starts_with(SESSION_MAGIC), "plaintext file left at {}", p.display());
+            assert!(!contem_chave(&bytes, &key), "key leaked in {}", p.display());
+        }
+        let again = FileSession::load(path.clone());
+        assert_eq!(again.dc_option(dc.id).unwrap().unwrap().auth_key, Some(key));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_removes_session_temp_and_pending_files() {
+        let dir = temp_dir();
+        for name in ["session.json", "pending-abc.json"] {
+            let base = dir.join(name);
+            let copies = [base.clone(), base.with_extension("json.bak"), base.with_extension("json.tmp")];
+            for p in &copies { std::fs::write(p, b"fake-session").unwrap(); }
+            apagar_sessao(&base);
+            for p in &copies { assert!(!p.exists(), "leftover {}", p.display()); }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod index_snapshot_tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::HashMap;
+
+    const OWNER: i64 = 777;
+
+    fn sample_index(rev: i64) -> Value {
+        json!({
+            "app": "xerife-teledisco", "version": 1, "rev": rev, "savedAt": 12345,
+            "nodes": [
+                { "path": "/", "type": "dir" },
+                { "path": "/docs", "type": "dir" },
+                { "path": "/docs/a.txt", "type": "file", "size": 5, "parts": [{ "msgId": 10, "size": 5 }], "mtime": 1, "ctime": 1 }
+            ],
+            "meta": {}
+        })
+    }
+
+    fn v2_caption(rev: i64) -> String { format!("{} index v2 rev {}", CHANNEL_MARK, rev) }
+    fn v1_caption(rev: i64) -> String { format!("{} index rev {}", CHANNEL_MARK, rev) }
+
+    fn candidate(msg_id: i64, sender_id: Option<i64>, caption: &str, file_name: &str, size: Option<usize>) -> CandidatoIndice {
+        CandidatoIndice { msg_id, sender_id, caption: caption.to_string(), file_name: Some(file_name.to_string()), declared_size: size }
+    }
+
+    #[test]
+    fn envelope_round_trip_and_readback_tamper_is_rejected() {
+        let payload = sample_index(9);
+        let snap = criar_snapshot_indice(&payload).unwrap();
+        let formato = validar_cabecalho_index(OWNER, Some(OWNER), Some(INDEX_FILE_NAME), &v2_caption(9), Some(snap.len())).unwrap();
+        assert_eq!(formato, FormatoSnapshot::Novo { rev: 9 });
+        assert_eq!(decodificar_snapshot(formato, &snap).unwrap(), payload);
+
+        // Simulate a read-back whose payload changed after upload: the checksum must reject it.
+        let mut envelope: Value = serde_json::from_slice(&snap).unwrap();
+        envelope["payload"]["nodes"].as_array_mut().unwrap().pop();
+        let tampered = serde_json::to_vec(&envelope).unwrap();
+        assert!(decodificar_snapshot(formato, &tampered).is_err());
+
+        // Wrong caption revision and bounded size also fail closed.
+        let wrong_rev = validar_cabecalho_index(OWNER, Some(OWNER), Some(INDEX_FILE_NAME), &v2_caption(10), Some(snap.len())).unwrap();
+        assert!(decodificar_snapshot(wrong_rev, &snap).is_err());
+        assert!(decodificar_snapshot_com_limite(formato, &snap, snap.len().saturating_sub(1)).is_err());
+    }
+
+    #[test]
+    fn helper_posts_and_ordinary_drive_files_are_rejected() {
+        let snap = criar_snapshot_indice(&sample_index(9)).unwrap();
+        let cap = v2_caption(9);
+        let len = Some(snap.len());
+        // Helper bot or extra account (sender differs from the main owner).
+        assert!(validar_cabecalho_index(OWNER, Some(OWNER + 1), Some(INDEX_FILE_NAME), &cap, len).is_err());
+        // Anonymous/channel sender without the main user id.
+        assert!(validar_cabecalho_index(OWNER, None, Some(INDEX_FILE_NAME), &cap, len).is_err());
+        // A real drive file named teledisco-indice.json has the drive caption, not the backup marker.
+        assert!(validar_cabecalho_index(OWNER, Some(OWNER), Some(INDEX_FILE_NAME), "📁 /teledisco-indice.json", len).is_err());
+        // Wrong file name and oversized declaration.
+        assert!(validar_cabecalho_index(OWNER, Some(OWNER), Some("notes.json"), &cap, len).is_err());
+        assert!(validar_cabecalho_index(OWNER, Some(OWNER), Some(INDEX_FILE_NAME), &cap, Some(INDEX_MAX_BYTES + 1)).is_err());
+        assert!(validar_cabecalho_index(OWNER, Some(OWNER), Some(INDEX_FILE_NAME), &cap, Some(0)).is_err());
+        // Bad owner id or malformed revision.
+        assert!(validar_cabecalho_index(0, Some(0), Some(INDEX_FILE_NAME), &cap, len).is_err());
+        assert!(validar_cabecalho_index(OWNER, Some(OWNER), Some(INDEX_FILE_NAME), &format!("{} index v2 rev x", CHANNEL_MARK), len).is_err());
+    }
+
+    #[test]
+    fn legacy_main_backup_is_accepted_only_with_old_exact_caption() {
+        let payload = sample_index(4);
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        let cap = v1_caption(4);
+        let formato = validar_cabecalho_index(OWNER, Some(OWNER), Some(INDEX_FILE_NAME), &cap, Some(bytes.len())).unwrap();
+        assert_eq!(formato, FormatoSnapshot::Legado { rev: 4 });
+        assert_eq!(decodificar_snapshot(formato, &bytes).unwrap(), payload);
+
+        // Legacy captions from anyone else, and legacy JSON under a v2 caption, are rejected.
+        assert!(validar_cabecalho_index(OWNER, Some(OWNER + 1), Some(INDEX_FILE_NAME), &cap, Some(bytes.len())).is_err());
+        let wrong_rev = validar_cabecalho_index(OWNER, Some(OWNER), Some(INDEX_FILE_NAME), &v1_caption(5), Some(bytes.len())).unwrap();
+        assert!(decodificar_snapshot(wrong_rev, &bytes).is_err());
+        let v2 = validar_cabecalho_index(OWNER, Some(OWNER), Some(INDEX_FILE_NAME), &v2_caption(4), Some(bytes.len())).unwrap();
+        assert!(decodificar_snapshot(v2, &bytes).is_err());
+    }
+
+    #[tokio::test]
+    async fn newest_fake_candidates_are_skipped_for_older_valid_snapshot() {
+        let older_payload = sample_index(3);
+        let older_snap = criar_snapshot_indice(&older_payload).unwrap();
+        let tampered_payload = sample_index(50);
+        let tampered_snap = criar_snapshot_indice(&tampered_payload).unwrap();
+        let mut env: Value = serde_json::from_slice(&tampered_snap).unwrap();
+        env["payload"]["nodes"].as_array_mut().unwrap().pop();
+        let tampered_bytes = serde_json::to_vec(&env).unwrap();
+
+        let candidatos = vec![
+            candidate(100, Some(OWNER), &v2_caption(3), INDEX_FILE_NAME, Some(older_snap.len())),
+            candidate(200, Some(OWNER + 1), &v2_caption(99), INDEX_FILE_NAME, Some(50)),
+            candidate(201, Some(OWNER), "📁 /teledisco-indice.json", INDEX_FILE_NAME, Some(50)),
+            candidate(202, Some(OWNER), &v2_caption(50), INDEX_FILE_NAME, Some(tampered_bytes.len())),
+            candidate(203, Some(OWNER), &v2_caption(5), "notes.txt", Some(50)),
+        ];
+        let bytes: HashMap<i64, Vec<u8>> = HashMap::from([(100, older_snap.clone()), (202, tampered_bytes)]);
+        let baixar = |id: i64| {
+            let b = bytes.get(&id).cloned();
+            async move { b.ok_or_else(|| "unexpected download".to_string()) }
+        };
+        let got = selecionar_snapshot_index(OWNER, None, candidatos, baixar).await.unwrap().unwrap();
+        assert_eq!(got.msg_id, 100);
+        assert!(!got.legacy);
+        assert_eq!(got.payload.unwrap(), older_payload);
+    }
+
+    #[tokio::test]
+    async fn no_valid_or_unreadable_newer_snapshot_fails_closed() {
+        let valid_snap = criar_snapshot_indice(&sample_index(1)).unwrap();
+        let cap = v2_caption(1);
+
+        // Only helper/user posts named like an index: error, not an empty index.
+        let only_fake = vec![candidate(10, Some(OWNER + 1), &cap, INDEX_FILE_NAME, Some(valid_snap.len()))];
+        let no_bytes: HashMap<i64, Vec<u8>> = HashMap::new();
+        let r = selecionar_snapshot_index(OWNER, None, only_fake, |_| { let b = no_bytes.get(&0).cloned(); async move { b.ok_or_else(|| "no bytes".to_string()) } }).await;
+        assert!(r.is_err());
+
+        // No named index candidate at all means not found (Ok(None)).
+        let unrelated = vec![candidate(11, Some(OWNER), &cap, "notes.txt", Some(1))];
+        let r = selecionar_snapshot_index(OWNER, None, unrelated, |_| async { Ok(Vec::new()) }).await;
+        assert!(r.unwrap().is_none());
+
+        // A header-valid newer candidate that cannot be downloaded must fail the remote check,
+        // even when an older valid candidate exists (so a backup cannot overwrite newer data).
+        let candidates = vec![
+            candidate(100, Some(OWNER), &cap, INDEX_FILE_NAME, Some(valid_snap.len())),
+            candidate(202, Some(OWNER), &v2_caption(2), INDEX_FILE_NAME, Some(50)),
+        ];
+        let r = selecionar_snapshot_index(OWNER, Some(100), candidates, |_| async { Err("network down".to_string()) }).await;
+        assert!(r.is_err());
+    }
+
+    #[tokio::test]
+    async fn known_snapshot_does_not_download_and_up_to_date_returns_no_payload() {
+        let snap = criar_snapshot_indice(&sample_index(7)).unwrap();
+        let candidates = vec![candidate(150, Some(OWNER), &v2_caption(7), INDEX_FILE_NAME, Some(snap.len()))];
+        let got = selecionar_snapshot_index(OWNER, Some(200), candidates, |_| async { Err("must not download".to_string()) }).await.unwrap().unwrap();
+        assert_eq!(got.msg_id, 150);
+        assert!(got.payload.is_none());
     }
 }
