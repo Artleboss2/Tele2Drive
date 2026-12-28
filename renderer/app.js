@@ -13,6 +13,28 @@ const fmt = (b) => {
   const i = Math.min(Math.floor(Math.log(b) / Math.log(1024)), u.length - 1);
   return (b / 1024 ** i).toFixed(i ? 1 : 0) + ' ' + u[i];
 };
+const fmtTempo = (s) => {
+  s = Math.max(0, Math.round(s));
+  if (s < 60) return s + 's';
+  const m = Math.floor(s / 60), r = s % 60;
+  if (m < 60) return `${m}m ${String(r).padStart(2, '0')}s`;
+  return `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, '0')}m`;
+};
+// Upload/download speed and time left, measured between screen updates.
+const amostras = new Map(); // id -> { t, done, vel }
+function medir(a) {
+  const agora = performance.now();
+  const m = amostras.get(a.id);
+  if (!m || a.done < m.done || agora - m.t > 3000) { amostras.set(a.id, { t: agora, done: a.done, vel: 0 }); return { vel: 0, eta: null }; }
+  const dt = (agora - m.t) / 1000;
+  if (dt >= 0.4) {
+    const inst = Math.max(0, (a.done - m.done) / dt);
+    const vel = m.vel ? m.vel * 0.6 + inst * 0.4 : inst;
+    amostras.set(a.id, { t: agora, done: a.done, vel });
+  }
+  const cur = amostras.get(a.id);
+  return { vel: cur.vel, eta: cur.vel > 0 && a.total > a.done ? (a.total - a.done) / cur.vel : null };
+}
 
 function toast(msg, erro) {
   const t = $('toast');
@@ -83,7 +105,7 @@ function render(s) {
   // drive panel
   const m = s.mounted;
   $('disco').classList.toggle('montado', !!m);
-  $('discoTitulo').textContent = m ? `Tele2Drive (${m.letter}:)` : 'Tele2Drive';
+  $('discoTitulo').textContent = m ? `${s.driveName} (${m.letter}:)` : s.driveName;
   $('discoSub').textContent = m ? 'Mounted — open it in File Explorer like a normal drive' : (logado ? 'Ready to mount' : 'Disconnected');
   $('discoUso').textContent = `${fmt(s.stats.bytes)} used · unlimited space`;
   $('btMontar').classList.toggle('oculto', !!m);
@@ -113,8 +135,10 @@ function render(s) {
   renderChave(s.apiKey);
 
   const at = $('atividade');
-  if (!s.activity.length) at.innerHTML = '<p class="vazio">No transfers right now.</p>';
+  if (!s.activity.length) { at.innerHTML = '<p class="vazio">No transfers right now.</p>'; amostras.clear(); }
   else {
+    const vistos = new Set(s.activity.map((a) => a.id));
+    for (const id of [...amostras.keys()]) if (!vistos.has(id)) amostras.delete(id);
     at.innerHTML = '';
     for (const a of s.activity) {
       const pct = a.total ? Math.min(100, (a.done / a.total) * 100) : 0;
@@ -123,7 +147,11 @@ function render(s) {
       el.innerHTML = `<span class="tipo"></span><span class="nome"></span><span class="medida"></span>${a.cancelavel ? '<button class="sec cancelar">Cancel</button>' : '<span></span>'}<div class="barra"><i style="width:${pct.toFixed(1)}%"></i></div>`;
       el.children[0].textContent = a.type;
       el.children[1].textContent = a.name;
-      el.children[2].textContent = a.total ? `${fmt(a.done)} / ${fmt(a.total)}` : fmt(a.done);
+      const { vel, eta } = medir(a);
+      let medida = a.total ? `${fmt(a.done)} / ${fmt(a.total)}` : fmt(a.done);
+      if (vel > 0) medida += ` · ${fmt(vel)}/s`;
+      if (eta && eta > 1) medida += ` · ${fmtTempo(eta)} left`;
+      el.children[2].textContent = medida;
       const bt = el.querySelector('.cancelar');
       if (bt) bt.onclick = () => chamar(null, 'cancelarTransferencia', a.id);
       at.appendChild(el);
@@ -195,12 +223,25 @@ let pastaCacheEscolhida; // undefined = unchanged; '' = default
 const modoEscolhido = () => (document.querySelector('input[name=modoEnvio]:checked') || {}).value || 'direto';
 const atualizaModo = () => $('lblCache').classList.toggle('oculto', modoEscolhido() !== 'cache');
 document.querySelectorAll('input[name=modoEnvio]').forEach((r) => r.addEventListener('change', atualizaModo));
+const atualizaHumanizar = () => {
+  const on = $('optHumanizar').checked;
+  $('optHumanizarRitmo').disabled = !on;
+  $('infoHumanizar').textContent = on
+    ? 'Parts and files are sent with small random pauses. A FLOOD_WAIT from Telegram is always respected.'
+    : 'Off: files are sent as fast as possible, like before. Telegram may limit or ban the account when you copy a lot.';
+};
+$('optHumanizar').addEventListener('change', atualizaHumanizar);
 async function carregarOpcoes() {
   const o = await chamar(null, 'opcoes');
   if (!o) return;
   $('optAutoMount').checked = o.autoMount;
   $('optAutoStart').checked = o.autoStart;
   $('optCache').value = o.cacheSizeGB;
+  $('optDriveName').value = o.driveName;
+  const hum = o.humanizar || { enabled: true, level: 'balanced' };
+  $('optHumanizar').checked = !!hum.enabled;
+  $('optHumanizarRitmo').value = hum.level || 'balanced';
+  atualizaHumanizar();
   $('optMiniaturas').checked = o.miniaturas;
   document.querySelectorAll('input[name=modoEnvio]').forEach((r) => { r.checked = r.value === o.modoEnvio; });
   const sel = $('optPrevias');
@@ -216,12 +257,12 @@ $('btPastaCache').onclick = async () => {
 };
 $('btPastaPadrao').onclick = () => { pastaCacheEscolhida = ''; $('infoPastaCache').textContent = 'Default folder (click Save)'; };
 $('btSalvarOpc').onclick = async () => {
-  const o = { autoMount: $('optAutoMount').checked, autoStart: $('optAutoStart').checked, cacheSizeGB: Number($('optCache').value), miniaturas: $('optMiniaturas').checked, modoEnvio: modoEscolhido(), cachePreviasMB: Number($('optPrevias').value) };
+  const o = { driveName: $('optDriveName').value, humanizar: { enabled: $('optHumanizar').checked, level: $('optHumanizarRitmo').value }, autoMount: $('optAutoMount').checked, autoStart: $('optAutoStart').checked, cacheSizeGB: Number($('optCache').value), miniaturas: $('optMiniaturas').checked, modoEnvio: modoEscolhido(), cachePreviasMB: Number($('optPrevias').value) };
   if (pastaCacheEscolhida !== undefined) o.pastaCache = pastaCacheEscolhida;
   const r = await chamar($('btSalvarOpc'), 'salvarOpcoes', o);
   if (!r) return;
   pastaCacheEscolhida = undefined;
-  toast(r.remontar === 'feito' ? 'Options saved. The drive was remounted with the new mode.' : r.remontar === 'depois' ? 'Options saved. The new mode applies when the uploads finish and the drive is mounted again.' : 'Options saved.');
+  toast(r.remontar === 'feito' ? 'Options saved. The drive was remounted with the new settings.' : r.remontar === 'depois' ? 'Options saved. The new settings apply when the uploads finish and the drive is mounted again.' : 'Options saved.');
   carregarOpcoes();
 };
 
