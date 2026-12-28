@@ -214,6 +214,13 @@
       <p class="dica" id="poolResumo"></p>
       <p class="dica" id="poolEstado"></p>
       <div class="convs" id="poolContas"></div>
+      <h2>Create helper accounts automatically</h2>
+      <p class="dica">No phone number needed: Tele2Drive asks <b>@BotFather</b> to create helper accounts (Telegram bots) with your main account, adds them to your channel as posters and uses them for uploads like any extra account. Telegram lets one account create up to 20 bots and may ask to wait after several in a row; each helper takes a few seconds.</p>
+      <div class="linha pool-linha" id="poolBoxBots">
+        <label>How many helper accounts<input id="poolBotsQtd" type="number" min="1" max="19" value="5" inputmode="numeric"></label>
+        <button class="prim" id="btPoolCriarBots">Create helper accounts</button>
+      </div>
+      <p class="dica oculto" id="poolBotsEstado"></p>
       <h2>Add an account</h2>
       <p class="dica">Enter the other account's phone number. Tele2Drive signs it in, adds it to the channel and gives it permission to post. You can remove an account at any time.</p>
       <div class="linha pool-linha" id="poolBoxTel">
