@@ -222,12 +222,38 @@ Helper scripts:
 Build notes, the differences against upstream and the known limitations are in
 [PROJECT-NOTES.md](PROJECT-NOTES.md).
 
+### Rust edition (light build, no Electron)
+
+The app also ships as a native Rust program (`rust/`) that keeps the **same UI**
+(`renderer/index.html`, `style.css`, `app.js` are embedded unchanged and talk to the Rust core
+through a small `window.api` bridge). It uses one native WebView2 window instead of Electron, so
+it needs much less memory and disk space.
+
+Requires **Rust 1.80+** (MSVC toolchain on Windows) and the same two files in `vendor/`
+(`rclone.exe`, `winfsp.msi`).
+
+```bash
+cd rust
+cargo build --release
+```
+
+The binary is `rust/target/release/tele2drive.exe`. Put it next to `vendor\rclone.exe` and
+`vendor\winfsp.msi`; data (config, session, index, cache) is stored in `Tele2Drive-dados` next to
+the exe, like the portable Electron build. Set `T2D_DATA_DIR` to use another data folder.
+
+It can reuse the `Tele2Drive-dados` folder of the Electron version: settings, the Telegram app key
+and the encryption key are read (Windows DPAPI / Electron `safeStorage` format). The login session
+has its own format, so sign in again once (QR code or phone code). Conversation sync,
+folders-as-channels and the icon pre-loader are reduced in this version; the drive, encryption,
+humanized sending, index backup, mount and updates are ported.
+
 ## Project structure
 
 | Folder / file | What it is |
 |---|---|
 | `main.js`, `preload.js` | Electron main process, tray and the safe bridge to the UI |
-| `renderer/` | interface (HTML, CSS, JS) |
+| `rust/` | native Rust edition: window + `window.api` bridge (`src/main.rs`), Telegram, WebDAV server, mounter, index, encryption, pacing |
+| `renderer/` | interface (HTML, CSS, JS) — shared unchanged by both editions |
 | `src/engine.js` | ties everything together: login, index, server, mount, sync |
 | `src/telegram.js`, `src/flood-wait.js`, `src/humanize.js` | Telegram connection (GramJS), chunked upload/download, flood-wait handling, humanized sending pace, preview cache |
 | `src/webdav.js` | local WebDAV server the drive talks to |
