@@ -258,15 +258,55 @@ pub fn comando(programa: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     cmd
 }
 
-/// Opens a file, folder or URL with the default Windows program.
+/// Opens a folder, drive or validated release link with the default program.
+/// URLs are limited to the project's release-tag allowlist, and Windows uses ShellExecuteW so
+/// characters such as `&`, `|`, `%VAR%` and quotes never reach a command interpreter.
+fn alvo_abrir_valido(alvo: &str) -> Result<(), String> {
+    if alvo.is_empty() || alvo.contains('\0') {
+        return Err("Invalid path or URL.".into());
+    }
+    let lower = alvo.to_ascii_lowercase();
+    let looks_url = lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("ftp://")
+        || lower.starts_with("file://")
+        || lower.starts_with("mailto:")
+        || alvo.contains("://");
+    if looks_url && !crate::updater::url_release_valida(alvo) {
+        return Err("Only Tele2Drive release links can be opened.".into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn abrir_windows(alvo: &str) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(hwnd: *mut c_void, operation: *const u16, file: *const u16,
+                         parameters: *const u16, directory: *const u16, show: i32) -> *mut c_void;
+    }
+    fn wide(s: &str) -> Vec<u16> {
+        std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    }
+    let op = wide("open");
+    let file = wide(alvo);
+    let r = unsafe {
+        ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), 1)
+    };
+    if (r as isize) <= 32 {
+        Err(format!("Windows could not open the target (code {}).", r as isize))
+    } else {
+        Ok(())
+    }
+}
+
 pub fn abrir(alvo: String) -> Result<(), String> {
+    alvo_abrir_valido(&alvo)?;
     #[cfg(windows)]
     {
-        comando("cmd")
-            .args(["/C", "start", "", &alvo])
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        abrir_windows(&alvo)
     }
     #[cfg(not(windows))]
     {
@@ -282,6 +322,23 @@ pub fn log_write(path: &std::path::Path, line: &str) {
     }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "{}", line);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_validation_blocks_foreign_urls_and_keeps_paths_literal() {
+        assert!(alvo_abrir_valido("https://github.com/Artleboss2/Tele2Drive/releases/tag/v0.16.0").is_ok());
+        assert!(alvo_abrir_valido("https://github.com/Artleboss2/Tele2Drive/releases/tag/v0.16.0&calc").is_err());
+        assert!(alvo_abrir_valido("https://evil.test/Tele2Drive").is_err());
+        assert!(alvo_abrir_valido("file:///C:/Windows/System32/calc.exe").is_err());
+        assert!(alvo_abrir_valido("mailto:someone@example.test").is_err());
+        assert!(alvo_abrir_valido("C:\\Temp\\t2d&calc|test").is_ok(), "a folder path is passed literally, not through a shell");
+        assert!(alvo_abrir_valido("T:\\").is_ok());
+        assert!(alvo_abrir_valido("bad\0path").is_err());
     }
 }
 

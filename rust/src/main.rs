@@ -7,6 +7,7 @@ mod config;
 mod crypto;
 mod engine;
 mod index;
+mod instance_lock;
 mod mount;
 mod pacing;
 mod pool;
@@ -35,6 +36,7 @@ enum UserEvent {
 
 const BRIDGE_JS: &str = r#"
 (function(){
+  var T2D_TOKEN = "__T2D_TOKEN__";
   var pending = new Map(); var seq = 0; var handlers = { estado: [], erro: [] };
   window.__t2d = {
     resolve: function(id, ok, payload) {
@@ -49,7 +51,7 @@ const BRIDGE_JS: &str = r#"
   function call(ch, args) {
     return new Promise(function(res){
       var id = ++seq; pending.set(id, res);
-      try { window.ipc.postMessage(JSON.stringify({ id: id, ch: ch, args: args })); }
+      try { window.ipc.postMessage(JSON.stringify({ id: id, ch: ch, args: args, token: T2D_TOKEN })); }
       catch (e) { pending.delete(id); res({ ok: false, error: String(e) }); }
     });
   }
@@ -67,19 +69,38 @@ const BRIDGE_JS: &str = r#"
 })();
 "#;
 
-fn achar_vendor(exe_dir: &std::path::Path, data_dir: &std::path::Path, name: &str) -> PathBuf {
-    let candidates = [
-        exe_dir.join("vendor").join(name),
-        exe_dir.join("resources").join("vendor").join(name),
-        exe_dir.join("..").join("vendor").join(name),
-        exe_dir.join("..").join("..").join("vendor").join(name),
-        exe_dir.join("..").join("..").join("..").join("vendor").join(name),
-        data_dir.join("vendor").join(name),
-        data_dir.join("..").join("vendor").join(name),
-        PathBuf::from("vendor").join(name),
-    ];
-    for c in &candidates { if c.exists() { return c.clone(); } }
+/// Looks for a bundled component only in the installation's own vendor folders. Parent folders,
+/// the data folder and the current working folder are never trusted: they are writable by other
+/// local users and would let a planted rclone.exe or winfsp.msi run.
+fn achar_vendor(exe_dir: &std::path::Path, name: &str) -> PathBuf {
+    let base = exe_dir.canonicalize().unwrap_or_else(|_| exe_dir.to_path_buf());
+    for root in [exe_dir.join("vendor"), exe_dir.join("resources").join("vendor")] {
+        let candidate = root.join(name);
+        let Ok(md) = std::fs::symlink_metadata(&candidate) else { continue };
+        if !md.file_type().is_file() { continue; }
+        let (Ok(canon), Ok(root_canon)) = (candidate.canonicalize(), root.canonicalize()) else { continue };
+        if canon.starts_with(&base) && canon.parent() == Some(root_canon.as_path()) {
+            return candidate;
+        }
+    }
     exe_dir.join("vendor").join(name)
+}
+
+/// The WebView may only show the bundled app page. Parsing the authority strictly rejects foreign
+/// hosts, user-info tricks and the old `http://t2d.localhost...` prefix bypass.
+fn navegacao_permitida(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("t2d://") else { return false };
+    let (authority, path) = match rest.split_once('/') {
+        Some((a, p)) => (a, p),
+        None => (rest, ""),
+    };
+    if !authority.eq_ignore_ascii_case("localhost") { return false; }
+    let path = path.split('#').next().unwrap_or(path);
+    path.is_empty() || path == "index.html"
+}
+
+fn ipc_token_valido(v: &Value, esperado: &str) -> bool {
+    !esperado.is_empty() && v.get("token").and_then(|t| t.as_str()) == Some(esperado)
 }
 
 fn instalar_winfsp(engine: &Engine) -> bool {
@@ -91,7 +112,7 @@ fn instalar_winfsp(engine: &Engine) -> bool {
         .args(["/i", &msi.to_string_lossy(), "/passive", "/norestart"])
         .status().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
     let ok = mount::winfsp_installed();
-    let msg = if ok { "WinFsp installed: the drive has no size limit.".to_string() } else { format!("WinFsp was not installed (code {}). The drive will run in limited mode.", code) };
+    let msg = if ok { "WinFsp installed: the drive can now be mounted.".to_string() } else { format!("WinFsp was not installed (code {}). The drive needs WinFsp and the bundled rclone to mount.", code) };
     engine.log(&msg);
     ok
 }
@@ -212,6 +233,53 @@ async fn handle_ipc(engine: Arc<Engine>, ch: &str, args: Value) -> Result<Value,
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn navigation_allows_only_the_local_app_page() {
+        assert!(navegacao_permitida("t2d://localhost/index.html"));
+        assert!(navegacao_permitida("t2d://localhost/index.html#section"));
+        assert!(!navegacao_permitida("t2d://localhost.evil.test/index.html"));
+        assert!(!navegacao_permitida("t2d://evil.test/index.html"));
+        assert!(!navegacao_permitida("t2d://localhost@evil.test/index.html"));
+        assert!(!navegacao_permitida("http://t2d.localhost.evil.test/"));
+        assert!(!navegacao_permitida("http://t2d.localhost@evil.test/"));
+        assert!(!navegacao_permitida("t2d://localhost/index.html?x=1"));
+        assert!(!navegacao_permitida("https://github.com/"));
+    }
+
+    #[test]
+    fn ipc_messages_need_the_launch_token() {
+        let expected = "abc123";
+        assert!(ipc_token_valido(&json!({ "token": "abc123", "ch": "estado" }), expected));
+        assert!(!ipc_token_valido(&json!({ "ch": "estado" }), expected));
+        assert!(!ipc_token_valido(&json!({ "token": "wrong", "ch": "estado" }), expected));
+        assert!(!ipc_token_valido(&json!({ "token": "" }), ""));
+    }
+
+    #[test]
+    fn vendor_lookup_ignores_parent_data_and_cwd_planted_files() {
+        let base = std::env::temp_dir().join(format!("t2d-vendor-test-{}", util::rand_hex(6)));
+        let exe = base.join("app");
+        let parent_vendor = base.join("vendor");
+        std::fs::create_dir_all(&parent_vendor).unwrap();
+        std::fs::write(parent_vendor.join("rclone.exe"), b"planted").unwrap();
+        std::fs::create_dir_all(exe.join("vendor")).unwrap();
+        std::fs::create_dir_all(exe.join("resources").join("vendor").join("rclone.exe")).unwrap();
+        // Directory with the file name is not a binary.
+        let none = achar_vendor(&exe, "rclone.exe");
+        assert!(!none.exists(), "parent/cwd/data candidates must not be selected");
+        // Only the app's own vendor folder is accepted.
+        let own = exe.join("vendor").join("rclone.exe");
+        std::fs::remove_dir_all(exe.join("resources").join("vendor").join("rclone.exe")).unwrap();
+        std::fs::write(&own, b"vendor").unwrap();
+        assert_eq!(achar_vendor(&exe, "rclone.exe"), own);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
 fn main() {
     let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|x| x.to_path_buf())).unwrap_or_else(|| PathBuf::from("."));
     let data_dir = match std::env::var("T2D_DATA_DIR") {
@@ -219,10 +287,18 @@ fn main() {
         _ => exe_dir.join("Tele2Drive-dados"),
     };
     let _ = std::fs::create_dir_all(&data_dir);
-    let rclone_path = achar_vendor(&exe_dir, &data_dir, "rclone.exe");
-    let winfsp_msi = achar_vendor(&exe_dir, &data_dir, "winfsp.msi");
+    let _instance_lock = match instance_lock::InstanceLock::acquire(&data_dir) {
+        Ok(l) => l,
+        Err(e) => {
+            instance_lock::show_error("Tele2Drive", &e);
+            eprintln!("{}", e);
+            return;
+        }
+    };
+    let rclone_path = achar_vendor(&exe_dir, "rclone.exe");
+    let winfsp_msi = achar_vendor(&exe_dir, "winfsp.msi");
     let cfg = Config::load(&data_dir);
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().thread_name("tele2drive").build().expect("tokio runtime");
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().thread_name("tele2drive").build().expect("tokio runtime");
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
@@ -254,14 +330,19 @@ fn main() {
     let ipc_engine = engine.clone();
     let ipc_proxy = proxy.clone();
     let ipc_rt = rt.handle().clone();
+    let bridge_token = util::rand_hex(16);
+    let bridge_js = BRIDGE_JS.replace("__T2D_TOKEN__", &bridge_token);
+    let ipc_esperado = bridge_token.clone();
     let webview = WebViewBuilder::new()
-        .with_initialization_script(BRIDGE_JS)
+        .with_initialization_script(&bridge_js)
         .with_ipc_handler(move |req: wry::http::Request<String>| {
             let body = req.body().clone();
             let eng = ipc_engine.clone();
             let px = ipc_proxy.clone();
+            let token_esperado = ipc_esperado.clone();
             ipc_rt.spawn(async move {
                 let Ok(v) = serde_json::from_str::<Value>(&body) else { return };
+                if !ipc_token_valido(&v, &token_esperado) { return; }
                 let id = v.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
                 let ch = v.get("ch").and_then(|x| x.as_str()).unwrap_or("").to_string();
                 let args = v.get("args").cloned().unwrap_or_else(|| json!([]));
@@ -286,7 +367,6 @@ fn main() {
                     .status(200)
                     .header("Content-Type", mime)
                     .header("Cache-Control", "no-store")
-                    .header("Access-Control-Allow-Origin", "*")
                     .body(std::borrow::Cow::Borrowed(bytes)).unwrap(),
                 None => wry::http::Response::builder()
                     .status(404)
@@ -294,7 +374,7 @@ fn main() {
                     .body(std::borrow::Cow::Borrowed(&b"not found"[..])).unwrap(),
             }
         })
-        .with_navigation_handler(|url| url.starts_with("t2d://") || url.starts_with("http://t2d.localhost"))
+        .with_navigation_handler(|url| navegacao_permitida(&url))
         .with_url("t2d://localhost/index.html")
         .build(&window)
         .expect("webview");
@@ -334,7 +414,12 @@ fn main() {
             }
             Event::UserEvent(UserEvent::Eval(js)) => { let _ = webview.evaluate_script(&js); }
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
-                rt.block_on(async { loop_engine.shutdown().await; });
+                // Never let a stuck network backup freeze the window forever: unmount/backup gets a
+                // bounded grace period, then the process exits.
+                let finished = rt.block_on(async {
+                    tokio::time::timeout(std::time::Duration::from_secs(20), loop_engine.shutdown()).await.is_ok()
+                });
+                if !finished { loop_engine.log("Closing timed out while stopping the drive; exiting now."); }
                 *control_flow = ControlFlow::Exit;
             }
             _ => {}
