@@ -1,23 +1,228 @@
 // Local WebDAV server (127.0.0.1) that exposes the index + Telegram as a file system, ported
 // from src/webdav.js. rclone (with WinFsp) mounts this server as a Windows drive letter.
 use crate::engine::Engine;
-use crate::index::{Chat, Node, Part};
+use crate::index::{Node, Part};
 use crate::pool::{PoolWorker, POOL_MIN_TOTAL};
-use crate::util::{base_of, esc_xml, href_of, http_date, iso_date, now_ms, parent_of, pct_decode, rand_hex};
+use crate::telegram::ErroLeitura;
+use crate::util::{base_of, esc_xml, href_of, http_date, iso_date, now_ms, parent_of, rand_hex};
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 
 // Telegram refuses files above 2 GB and with more than 4,000 parts (512 KB each).
 pub const PART_SIZE: usize = 1800 * 1024 * 1024;
 const FAKE_TOTAL: i64 = 1024i64 * 1024 * 1024 * 1024 * 1024; // 1 PB: Explorer shows "unlimited"
 
-fn is_test_file(name: &str) -> bool {
-    let l = name.to_lowercase();
-    l == "teracopytestfile" || (l.starts_with("teracopytestfile") && l["teracopytestfile".len()..].chars().all(|c| c.is_ascii_digit() || c == '-'))
+// Hard limits for the local WebDAV server.
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_HEADER_LINE: usize = 8 * 1024;
+const MAX_CONNECTIONS: usize = 128;
+const MAX_BODY_ALL: usize = 2 * 1024 * 1024;
+const MAX_CHUNK_PIECE: usize = 64 * 1024;
+const MAX_UPLOAD_BYTES: u64 = 1024 * 1024 * 1024 * 1024; // 1 TiB per file
+const MAX_PATH_UNITS: usize = 32_767;
+const MAX_SEGMENT_UNITS: usize = 255;
+const HEADER_TIMEOUT: Duration = Duration::from_secs(15);
+const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const LOCK_TTL_MS: i64 = 3600 * 1000;
+
+fn http_400(msg: String) -> String { format!("#400#{}", msg) }
+fn http_507(msg: String) -> String { format!("#507#{}", msg) }
+
+fn separar_erro_http(e: &str) -> (u16, String) {
+    if let Some(m) = e.strip_prefix("#400#") { (400, m.to_string()) }
+    else if let Some(m) = e.strip_prefix("#507#") { (507, m.to_string()) }
+    else { (500, e.to_string()) }
+}
+
+fn chave_para_envio(cifrar: bool, chave: Option<[u8; 32]>) -> Result<Option<[u8; 32]>, (u16, String)> {
+    if !cifrar { return Ok(None); }
+    match chave {
+        Some(k) => Ok(Some(k)),
+        None => Err((423, "Encryption is locked: enter the encryption password in Options before uploading.".into())),
+    }
+}
+
+fn etag_node(node: &Node) -> String {
+    let tags: Vec<String> = node.parts.iter().map(|p| match &p.chat {
+        None => p.msg_id.to_string(),
+        Some(c) => format!("{}.{}", c.kind.chars().next().filter(|ch| ch.is_ascii_alphanumeric()).unwrap_or('x'), p.msg_id),
+    }).collect();
+    format!("\"{}-{}\"", tags.join("-"), node.size)
+}
+
+fn parse_u64_digits(s: &str) -> Result<u64, ()> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) { return Err(()); }
+    s.parse::<u64>().map_err(|_| ())
+}
+
+/// Strict single-range parser. Any malformed or multi-range header is rejected.
+fn parse_range(header: &str, size: u64) -> Result<(u64, u64), ()> {
+    let rest = header.strip_prefix("bytes=").ok_or(())?;
+    if rest.contains(',') || size == 0 { return Err(()); }
+    let (a, b) = rest.split_once('-').ok_or(())?;
+    if a.is_empty() {
+        let n = parse_u64_digits(b)?;
+        if n == 0 { return Err(()); }
+        let n = n.min(size);
+        return Ok((size - n, size - 1));
+    }
+    let start = parse_u64_digits(a)?;
+    if start >= size { return Err(()); }
+    if b.is_empty() { return Ok((start, size - 1)); }
+    let end = parse_u64_digits(b)?;
+    if end < start { return Err(()); }
+    Ok((start, end.min(size - 1)))
+}
+
+fn parse_content_length(headers: &HashMap<String, String>) -> Result<Option<usize>, (u16, String)> {
+    let te = headers.get("transfer-encoding").map(|v| v.to_lowercase());
+    if let Some(te) = te {
+        if !te.split(',').any(|v| v.trim() == "chunked") {
+            return Err((400, "Unsupported Transfer-Encoding".into()));
+        }
+        if headers.contains_key("content-length") {
+            return Err((400, "Both Transfer-Encoding and Content-Length were sent".into()));
+        }
+        return Ok(None);
+    }
+    let Some(v) = headers.get("content-length") else { return Ok(None); };
+    let t = v.trim();
+    let n = parse_u64_digits(t).map_err(|_| (400, "Invalid Content-Length".to_string()))?;
+    if n > MAX_UPLOAD_BYTES { return Err((413, "File is too large".into())); }
+    let n = usize::try_from(n).map_err(|_| (413, "File is too large".to_string()))?;
+    Ok(Some(n))
+}
+
+fn hex_digit(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Strict percent-decoder: malformed escapes and invalid UTF-8 are rejected.
+fn decodificar_caminho(raw: &str) -> Result<String, String> {
+    let b = raw.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'%' {
+            if i + 2 >= b.len() { return Err("Invalid percent escape in path".into()); }
+            let hi = hex_digit(b[i + 1]).ok_or_else(|| "Invalid percent escape in path".to_string())?;
+            let lo = hex_digit(b[i + 2]).ok_or_else(|| "Invalid percent escape in path".to_string())?;
+            out.push(hi * 16 + lo);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "Path is not valid UTF-8".to_string())
+}
+
+fn segmento_reservado(stem: &str) -> bool {
+    let s = stem.trim_end_matches([' ', '.']).to_ascii_lowercase();
+    if ["con", "prn", "aux", "nul", "conin$", "conout$"].contains(&s.as_str()) { return true; }
+    let b = s.as_bytes();
+    b.len() == 4 && (s.starts_with("com") || s.starts_with("lpt")) && (b'1'..=b'9').contains(&b[3])
+}
+
+fn validar_segmento(seg: &str) -> Result<(), String> {
+    if seg.is_empty() { return Err("Empty path segment".into()); }
+    if seg == "." || seg == ".." { return Err("Dot path segments are not allowed".into()); }
+    if seg.ends_with('.') || seg.ends_with(' ') { return Err("A name cannot end with a dot or space".into()); }
+    if seg.encode_utf16().count() > MAX_SEGMENT_UNITS { return Err("A name is too long".into()); }
+    for ch in seg.chars() {
+        let c = ch as u32;
+        if c < 0x20 || c == 0x7f || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+            return Err("Invalid character in a file name".into());
+        }
+    }
+    let stem = seg.split('.').next().unwrap_or("");
+    if segmento_reservado(stem) { return Err("Reserved Windows device name".into()); }
+    Ok(())
+}
+
+/// Decodes and validates a WebDAV path, returning its normalized form.
+fn caminho_webdav(raw: &str) -> Result<String, String> {
+    let decoded = decodificar_caminho(raw)?;
+    if !decoded.starts_with('/') { return Err("Path must start with /".into()); }
+    if decoded == "/" { return Ok("/".into()); }
+    let mut body = decoded.as_str();
+    body = &body[1..];
+    if body.ends_with('/') {
+        if body.len() == 1 { return Err("Empty path segment".into()); }
+        body = &body[..body.len() - 1];
+    }
+    if body.is_empty() { return Err("Empty path segment".into()); }
+    let mut parts = Vec::new();
+    for seg in body.split('/') {
+        validar_segmento(seg)?;
+        parts.push(seg);
+    }
+    let out = format!("/{}", parts.join("/"));
+    if out.encode_utf16().count() > MAX_PATH_UNITS { return Err("Path is too long".into()); }
+    Ok(out)
+}
+
+fn propriedades_proppatch(body: &[u8]) -> Vec<String> {
+    const PERMITIDAS: [&str; 5] = ["Win32CreationTime", "Win32LastAccessTime", "Win32LastModifiedTime", "Win32ChangeTime", "Win32FileAttributes"];
+    let text = String::from_utf8_lossy(body);
+    let mut names: Vec<String> = Vec::new();
+    let mut rest = text.as_ref();
+    while let Some(i) = rest.find('<') {
+        rest = &rest[i + 1..];
+        if rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('!') { continue; }
+        let end = rest.find(|c: char| c.is_whitespace() || c == '>' || c == '/').unwrap_or(rest.len());
+        let tag = &rest[..end];
+        let local = tag.rsplit(':').next().unwrap_or("");
+        if let Some(canon) = PERMITIDAS.iter().find(|p| p.eq_ignore_ascii_case(local)) {
+            if !names.iter().any(|n| n == canon) { names.push((*canon).to_string()); }
+        }
+    }
+    names
+}
+
+/// Reads a chunked upload into a temp file. Any framing error, short body, write error or limit
+/// violation removes the temp file and returns an error; a partial body is never accepted.
+async fn ler_corpo_para_arquivo(req: &mut Req, tf: &std::path::Path) -> Result<i64, (u16, String)> {
+    use std::io::Write;
+    let mut f = std::fs::File::create(tf).map_err(|e| (507, e.to_string()))?;
+    let mut n = 0u64;
+    loop {
+        let chunk = match req.body_chunk().await {
+            Ok(Some(c)) => c,
+            Ok(None) => break,
+            Err(e) => { drop(f); let _ = std::fs::remove_file(tf); return Err((400, e)); }
+        };
+        n = n.saturating_add(chunk.len() as u64);
+        if n > MAX_UPLOAD_BYTES { drop(f); let _ = std::fs::remove_file(tf); return Err((413, "File is too large".into())); }
+        if let Err(e) = f.write_all(&chunk) { drop(f); let _ = std::fs::remove_file(tf); return Err((507, e.to_string())); }
+    }
+    if let Err(e) = f.flush().and_then(|_| f.sync_all()) {
+        drop(f); let _ = std::fs::remove_file(tf); return Err((507, e.to_string()));
+    }
+    Ok(n as i64)
+}
+
+/// A read failure is read-only: log it and keep the index/parts for a later retry or repair.
+fn tratar_falha_leitura(ctx: &Arc<Engine>, path: &str, err: &ErroLeitura) {
+    let detalhe = if err.faltando() {
+        "message missing on Telegram; index kept unchanged (needs repair)"
+    } else if err.transitorio() {
+        "temporary read error; index kept unchanged"
+    } else {
+        "read error; index kept unchanged"
+    };
+    ctx.log(&format!("Failed to read {} ({}): {}", path, detalhe, err));
 }
 
 pub fn mime_of(path: &str) -> &'static str {
@@ -46,10 +251,52 @@ impl Activity {
     }
 }
 
+#[derive(Clone)]
+struct LockEntry { token: String, expires: i64 }
+
+struct LockTable { map: Mutex<HashMap<String, LockEntry>> }
+
+impl LockTable {
+    fn new() -> LockTable { LockTable { map: Mutex::new(HashMap::new()) } }
+
+    fn acquire(&self, path: &str, now: i64) -> Result<String, (u16, String)> {
+        let mut m = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        m.retain(|_, l| l.expires > now);
+        if m.get(path).map(|l| l.expires > now).unwrap_or(false) {
+            return Err((423, "Path is locked".into()));
+        }
+        let token = format!("opaquelocktoken:{}", uuid_like());
+        m.insert(path.to_string(), LockEntry { token: token.clone(), expires: now + LOCK_TTL_MS });
+        Ok(token)
+    }
+
+    fn release(&self, path: &str, token: &str, now: i64) -> bool {
+        let mut m = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        m.retain(|_, l| l.expires > now);
+        match m.get(path) {
+            Some(l) if l.token == token => { m.remove(path); true }
+            _ => false,
+        }
+    }
+}
+
+/// Creates a lock without ever inserting a placeholder file into the index.
+fn preparar_lock(ix: &crate::index::IndexStore, locks: &LockTable, path: &str, now: i64) -> Result<String, (u16, String)> {
+    if ix.get(path).is_none() {
+        let parent = parent_of(path);
+        if !matches!(ix.get(&parent), Some(nd) if nd.is_dir()) {
+            return Err((409, "Parent folder does not exist".into()));
+        }
+    }
+    locks.acquire(path, now)
+}
+
 pub struct WebDav {
     pub port: AtomicU64,
     pub active: Mutex<HashMap<String, Arc<Activity>>>,
     cancelados: Mutex<HashMap<String, i64>>,
+    locks: LockTable,
+    conns: Arc<Semaphore>,
     ctx: Arc<Engine>,
     accept: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -58,7 +305,9 @@ fn status_text(code: u16) -> &'static str {
     match code {
         200 => "OK", 201 => "Created", 204 => "No Content", 206 => "Partial Content", 207 => "Multi-Status",
         400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed",
-        409 => "Conflict", 412 => "Precondition Failed", 416 => "Range Not Satisfiable", 499 => "Client Closed Request",
+        408 => "Request Timeout", 409 => "Conflict", 412 => "Precondition Failed", 413 => "Payload Too Large",
+        416 => "Range Not Satisfiable", 423 => "Locked", 431 => "Request Header Fields Too Large",
+        499 => "Client Closed Request", 503 => "Service Unavailable", 507 => "Insufficient Storage",
         _ => "Internal Server Error",
     }
 }
@@ -72,6 +321,8 @@ struct Req {
     chunked: bool,
     content_length: Option<usize>,
     body_read: bool,
+    chunk_left: usize,
+    need_chunk_crlf: bool,
 }
 
 impl Req {
@@ -84,33 +335,55 @@ impl Req {
             self.leftover.drain(..n);
             return Ok(n);
         }
-        self.stream.read(buf).await
+        match tokio::time::timeout(BODY_IDLE_TIMEOUT, self.stream.read(buf)).await {
+            Ok(r) => r,
+            Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "request body timed out")),
+        }
     }
 
-    /// Next piece of the request body (up to ~64 KB), decoded from Content-Length or chunked encoding.
+    /// Next piece of the request body (up to 64 KB), decoded from Content-Length or chunked encoding.
+    /// Chunk sizes are streamed in bounded pieces; errors and missing terminators are never
+    /// reported as a normal end of body.
     async fn body_chunk(&mut self) -> Result<Option<Vec<u8>>, String> {
         if self.body_read { return Ok(None); }
         if self.chunked {
-            loop {
+            if self.need_chunk_crlf {
+                let mut crlf = [0u8; 2];
+                self.read_exact_into(&mut crlf).await?;
+                if &crlf != b"\r\n" { return Err("Bad chunk terminator".into()); }
+                self.need_chunk_crlf = false;
+            }
+            if self.chunk_left == 0 {
                 let line = self.read_line().await?;
-                let hex = line.trim().split(';').next().unwrap_or("").trim().to_string();
-                let size = usize::from_str_radix(&hex, 16).map_err(|_| "Bad chunked body".to_string())?;
+                let size_txt = line.trim().split(';').next().unwrap_or("").trim();
+                if size_txt.is_empty() || !size_txt.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err("Bad chunk size".into());
+                }
+                let size = usize::from_str_radix(size_txt, 16).map_err(|_| "Bad chunk size".to_string())?;
+                if size as u64 > MAX_UPLOAD_BYTES { return Err("Chunk is too large".into()); }
                 if size == 0 {
-                    let _ = self.read_line().await;
+                    loop {
+                        let trailer = self.read_line().await?;
+                        if trailer == "\r\n" { break; }
+                    }
                     self.body_read = true;
                     return Ok(None);
                 }
-                let data = self.read_exact_n(size).await?;
-                let _ = self.read_exact_n(2).await; // CRLF
-                return Ok(Some(data));
+                self.chunk_left = size;
             }
+            let take = self.chunk_left.min(MAX_CHUNK_PIECE);
+            let mut out = vec![0u8; take];
+            self.read_exact_into(&mut out).await?;
+            self.chunk_left -= take;
+            if self.chunk_left == 0 { self.need_chunk_crlf = true; }
+            return Ok(Some(out));
         }
         match self.content_length {
             Some(n) => {
                 if n == 0 { self.body_read = true; return Ok(None); }
                 let mut buf = vec![0u8; n.min(256 * 1024)];
                 let got = self.fill(&mut buf).await.map_err(|e| e.to_string())?;
-                if got == 0 { self.body_read = true; return Ok(None); }
+                if got == 0 { return Err("Unexpected end of body".into()); }
                 buf.truncate(got);
                 let left = n - got;
                 self.content_length = Some(left);
@@ -126,32 +399,36 @@ impl Req {
         loop {
             let mut b = [0u8; 1];
             let n = self.fill(&mut b).await.map_err(|e| e.to_string())?;
-            if n == 0 { break; }
+            if n == 0 { return Err("Unexpected end of chunked body".into()); }
             out.push(b[0]);
             if out.ends_with(b"\r\n") { break; }
-            if out.len() > 8192 { return Err("Header line too long".into()); }
+            if out.len() > MAX_HEADER_LINE { return Err("Line too long".into()); }
         }
-        Ok(String::from_utf8_lossy(&out).to_string())
+        String::from_utf8(out).map_err(|_| "Invalid UTF-8 in request framing".into())
     }
 
-    async fn read_exact_n(&mut self, n: usize) -> Result<Vec<u8>, String> {
-        let mut out = vec![0u8; n];
+    async fn read_exact_into(&mut self, out: &mut [u8]) -> Result<(), String> {
         let mut off = 0;
-        while off < n {
+        while off < out.len() {
             let got = self.fill(&mut out[off..]).await.map_err(|e| e.to_string())?;
             if got == 0 { return Err("Unexpected end of body".into()); }
             off += got;
         }
-        Ok(out)
+        Ok(())
     }
 
-    async fn read_body_all(&mut self) -> Vec<u8> {
+    async fn read_body_all(&mut self) -> Result<Vec<u8>, String> {
         let mut out = Vec::new();
-        while let Ok(Some(c)) = self.body_chunk().await {
-            out.extend_from_slice(&c);
-            if out.len() > 2 * 1024 * 1024 { break; }
+        loop {
+            match self.body_chunk().await? {
+                Some(c) => {
+                    if out.len().saturating_add(c.len()) > MAX_BODY_ALL { return Err("Request body too large".into()); }
+                    out.extend_from_slice(&c);
+                }
+                None => break,
+            }
         }
-        out
+        Ok(out)
     }
 
     async fn drain_body(&mut self) {
@@ -177,6 +454,7 @@ impl WebDav {
     pub fn new(ctx: Arc<Engine>) -> Arc<WebDav> {
         Arc::new(WebDav {
             port: AtomicU64::new(0), active: Mutex::new(HashMap::new()), cancelados: Mutex::new(HashMap::new()),
+            locks: LockTable::new(), conns: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             ctx, accept: Mutex::new(None),
         })
     }
@@ -190,8 +468,15 @@ impl WebDav {
             loop {
                 match listener.accept().await {
                     Ok((stream, _)) => {
+                        let Ok(permit) = dav.conns.clone().try_acquire_owned() else {
+                            drop(stream);
+                            continue;
+                        };
                         let d = dav.clone();
-                        tokio::spawn(async move { let _ = d.serve(stream).await; });
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let _ = d.serve(stream).await;
+                        });
                     }
                     Err(_) => break,
                 }
@@ -224,10 +509,21 @@ impl WebDav {
         let mut stream = stream;
         let mut buf = Vec::with_capacity(8192);
         let mut tmp = [0u8; 4096];
-        loop {
-            let n = match stream.read(&mut tmp).await { Ok(0) | Err(_) => return Ok(()), Ok(n) => n };
-            buf.extend_from_slice(&tmp[..n]);
-            if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 128 * 1024 { break; }
+        let leitura = tokio::time::timeout(HEADER_TIMEOUT, async {
+            loop {
+                let n = match stream.read(&mut tmp).await { Ok(0) | Err(_) => return Err(()), Ok(n) => n };
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") { return Ok(true); }
+                if buf.len() > MAX_HEADER_BYTES { return Ok(false); }
+            }
+        }).await;
+        match leitura {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => {
+                respond(&mut stream, 431, &[], b"Request header too large", false).await;
+                return Ok(());
+            }
+            _ => return Ok(()),
         }
         let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { return Ok(()) };
         let head = String::from_utf8_lossy(&buf[..pos]).to_string();
@@ -246,11 +542,16 @@ impl WebDav {
             let after = &target[i + 3..];
             after.find('/').map(|j| &after[j..]).unwrap_or("/")
         } else { target };
-        let path_no_q = path_part.split('?').next().unwrap_or("/");
-        let path = crate::util::norm(&pct_decode(path_no_q));
-        let chunked = headers.get("transfer-encoding").map(|v| v.to_lowercase().contains("chunked")).unwrap_or(false);
-        let cl = headers.get("content-length").and_then(|v| v.trim().parse::<usize>().ok());
-        let mut req = Req { method: method.clone(), path: path.clone(), headers, leftover, stream, chunked, content_length: cl, body_read: false };
+        let raw_path = path_part.split('?').next().unwrap_or("/").to_string();
+        let chunked = headers.get("transfer-encoding").map(|v| v.to_lowercase().split(',').any(|x| x.trim() == "chunked")).unwrap_or(false);
+        let cl = match parse_content_length(&headers) {
+            Ok(v) => v,
+            Err((code, msg)) => {
+                respond(&mut stream, code, &[("Content-Type", "text/plain; charset=utf-8".into())], msg.as_bytes(), false).await;
+                return Ok(());
+            }
+        };
+        let mut req = Req { method: method.clone(), path: String::new(), headers, leftover, stream, chunked, content_length: cl, body_read: false, chunk_left: 0, need_chunk_crlf: false };
 
         let head_only = method == "HEAD";
         let token = self.ctx.dav_token();
@@ -262,6 +563,14 @@ impl WebDav {
             }
         }
         let extra = [("DAV", "1,2".to_string()), ("MS-Author-Via", "DAV".to_string())];
+        let path = match caminho_webdav(&raw_path) {
+            Ok(p) => p,
+            Err(e) => {
+                respond(&mut req.stream, 400, &[("Content-Type", "text/plain; charset=utf-8".into())], e.as_bytes(), head_only).await;
+                return Ok(());
+            }
+        };
+        req.path = path.clone();
         let res: Result<(), (u16, String)> = match method.as_str() {
             "OPTIONS" => {
                 let mut h: Vec<(&str, String)> = extra.to_vec();
@@ -277,7 +586,7 @@ impl WebDav {
             "MKCOL" => self.mkcol(&mut req).await,
             "MOVE" | "COPY" => self.move_copy(&mut req).await,
             "LOCK" => self.lock(&mut req).await,
-            "UNLOCK" => { respond(&mut req.stream, 204, &[], b"", false).await; Ok(()) }
+            "UNLOCK" => self.unlock(&mut req).await,
             _ => { respond(&mut req.stream, 405, &[], b"", false).await; Ok(()) }
         };
         if let Err((code, msg)) = res {
@@ -310,16 +619,10 @@ impl WebDav {
         format!("<D:response><D:href>{}</D:href><D:propstat><D:prop>{}</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>", esc_xml(&href_of(&node.path, is_dir)), props)
     }
 
-    fn etag(&self, node: &Node) -> String {
-        let tags: Vec<String> = node.parts.iter().map(|p| match &p.chat {
-            None => p.msg_id.to_string(),
-            Some(c) => format!("{}.{}", &c.kind[..c.kind.len().min(1)], p.msg_id),
-        }).collect();
-        format!("\"{}-{}\"", tags.join("-"), node.size)
-    }
+    fn etag(&self, node: &Node) -> String { etag_node(node) }
 
     async fn propfind(&self, req: &mut Req, extra: &[(&str, String)]) -> Result<(), (u16, String)> {
-        let _ = req.read_body_all().await;
+        req.read_body_all().await.map_err(|e| (400, e))?;
         let node = self.ctx.index.lock().unwrap().get(&req.path);
         let Some(node) = node else { return Err((404, "Not found".into())) };
         let depth = if req.header("depth") == Some("0") { 0 } else { 1 };
@@ -339,22 +642,10 @@ impl WebDav {
     }
 
     async fn proppatch(&self, req: &mut Req, extra: &[(&str, String)]) -> Result<(), (u16, String)> {
-        let body = req.read_body_all().await;
+        let body = req.read_body_all().await.map_err(|e| (400, e))?;
         let Some(node) = self.ctx.index.lock().unwrap().get(&req.path) else { return Err((404, "Not found".into())) };
-        let text = String::from_utf8_lossy(&body);
-        let mut names: Vec<String> = Vec::new();
-        let mut rest = text.as_ref();
-        while let Some(i) = rest.find('<') {
-            rest = &rest[i + 1..];
-            let end = rest.find(|c: char| c.is_whitespace() || c == '>' || c == '/').unwrap_or(rest.len());
-            let tag = &rest[..end];
-            let local = tag.split(':').last().unwrap_or(tag);
-            let low = local.to_lowercase();
-            if !["propertyupdate", "set", "prop", "remove", "multistatus", "response", "propstat", "status", "href"].contains(&low.as_str()) && !local.is_empty() && !local.starts_with('?') && !local.starts_with('!') {
-                if !names.contains(&local.to_string()) { names.push(local.to_string()); }
-            }
-        }
-        let props: String = names.iter().map(|n| format!("<Z:{} xmlns:Z=\"urn:schemas-microsoft-com:\"/>", n)).collect();
+        let names = propriedades_proppatch(&body);
+        let props: String = names.iter().map(|n| format!("<Z:{} xmlns:Z=\"urn:schemas-microsoft-com:\"/>", esc_xml(n))).collect();
         let xml = format!("<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>{}</D:href><D:propstat><D:prop>{}</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>", esc_xml(&href_of(&node.path, node.is_dir())), props);
         let mut h = extra.to_vec();
         h.push(("Content-Type", "application/xml; charset=utf-8".into()));
@@ -374,36 +665,25 @@ impl WebDav {
             return Ok(());
         }
         let size = node.size.max(0) as u64;
-        let (mut start, mut end, mut status) = (0u64, size.saturating_sub(1), 200u16);
-        if let Some(range) = req.header("range").map(|s| s.to_string()) {
-            if size > 0 {
-                if let Some(rest) = range.strip_prefix("bytes=") {
-                    let parts: Vec<&str> = rest.split('-').collect();
-                    if parts.len() == 2 {
-                        if parts[0].is_empty() {
-                            let n: u64 = parts[1].parse().unwrap_or(0);
-                            start = size.saturating_sub(n);
-                        } else {
-                            start = parts[0].parse().unwrap_or(0);
-                            if !parts[1].is_empty() { end = end.min(parts[1].parse().unwrap_or(end)); }
-                        }
-                        if start >= size || start > end {
-                            let h = [("Content-Range", format!("bytes */{}", size))];
-                            respond(&mut req.stream, 416, &h, b"", head_only).await;
-                            return Ok(());
-                        }
-                        status = 206;
-                    }
+        let (start, end, status) = match req.header("range").map(|s| s.to_string()) {
+            Some(range) => match parse_range(&range, size) {
+                Ok((s, e)) => (s, e, 206u16),
+                Err(()) => {
+                    let h = [("Content-Range", format!("bytes */{}", size))];
+                    respond(&mut req.stream, 416, &h, b"", head_only).await;
+                    return Ok(());
                 }
-            }
-        }
+            },
+            None => (0u64, size.saturating_sub(1), 200u16),
+        };
         if node.parts.iter().any(|p| p.cx.is_some()) && !self.ctx.pode_abrir_cifrado() {
             return Err((403, "Encrypted file: the encryption password is missing on this PC".into()));
         }
         let etag = self.etag(&node);
+        let len = if size == 0 { 0 } else { end - start + 1 };
         let mut h: Vec<(&str, String)> = vec![
             ("Content-Type", mime_of(&node.path).to_string()),
-            ("Content-Length", (if size == 0 { 0 } else { end - start + 1 }).to_string()),
+            ("Content-Length", len.to_string()),
             ("Accept-Ranges", "bytes".into()),
             ("Last-Modified", http_date(node.mtime)),
             ("ETag", etag),
@@ -416,10 +696,10 @@ impl WebDav {
         let _ = req.stream.write_all(header_txt.as_bytes()).await;
         if head_only || size == 0 { return Ok(()); }
 
-        let act = self.track("baixando", &base_of(&node.path), (end - start + 1) as i64, false);
+        let act = self.track("baixando", &base_of(&node.path), len as i64, false);
         let aborted = Arc::new(AtomicBool::new(false));
         let mut part_start = 0u64;
-        let mut failed: Option<String> = None;
+        let mut failed: Option<ErroLeitura> = None;
         'outer: for part in &node.parts {
             let psize = part.size.max(0) as u64;
             if psize == 0 { continue; }
@@ -454,15 +734,7 @@ impl WebDav {
         let _ = req.stream.flush().await;
         self.untrack(&act.id);
         if let Some(e) = failed {
-            let enoent = e.contains("was it deleted") || e.contains("not found") || e.to_uppercase().contains("ENOENT");
-            if enoent && !aborted.load(Ordering::SeqCst) {
-                let manter = self.ctx.antes_de_apagar(&node.path);
-                if let Ok(removed) = self.ctx.index.lock().unwrap().remove(&node.path) {
-                    self.ctx.log(&format!("Removed missing file from index (deleted on Telegram): {}", node.path));
-                    if !manter && removed.len() > 1 { self.ctx.apagar_orfas(removed); }
-                }
-            }
-            self.ctx.log(&format!("Failed to read {}: {}", node.path, e));
+            tratar_falha_leitura(&self.ctx, &node.path, &e);
             let _ = req.stream.shutdown().await;
         }
         Ok(())
@@ -478,6 +750,8 @@ impl WebDav {
                 if exp > now_ms() { return Err((403, "Upload cancelled".into())); }
             }
         }
+        // Fail closed before creating folders, reading the body or sending anything to Telegram.
+        let key = chave_para_envio(self.ctx.config_cifrar(), self.ctx.chave_cifra())?;
         let checagem: Result<(), (u16, String)> = {
             let mut ix = self.ctx.index.lock().unwrap();
             let parent = parent_of(&p);
@@ -491,23 +765,14 @@ impl WebDav {
         };
         if let Err(e) = checagem { req.drain_body().await; return Err(e); }
         let name = base_of(&p);
-        if is_test_file(&name) { req.drain_body().await; respond(&mut req.stream, 201, &[], b"", false).await; return Ok(()); }
         let existed = self.ctx.index.lock().unwrap().get(&p).is_some();
         let total = req.content_length.map(|n| n as i64);
         // Unknown size (chunked): buffer the body in a temp file first so Telegram gets exact part counts.
         let mut tmp_file: Option<std::path::PathBuf> = None;
         if total.is_none() {
             let tf = self.ctx.pasta_cache().join("temp").join(format!("put-{}.bin", rand_hex(6)));
-            if let Some(d) = tf.parent() { let _ = std::fs::create_dir_all(d); }
-            let mut f = match std::fs::File::create(&tf) { Ok(f) => f, Err(e) => return Err((500, e.to_string())) };
-            use std::io::Write;
-            let mut n = 0i64;
-            while let Ok(Some(c)) = req.body_chunk().await {
-                if f.write_all(&c).is_err() { break; }
-                n += c.len() as i64;
-            }
-            drop(f);
-            let _n = n;
+            if let Some(d) = tf.parent() { std::fs::create_dir_all(d).map_err(|e| (507, e.to_string()))?; }
+            ler_corpo_para_arquivo(req, &tf).await?;
             tmp_file = Some(tf);
         }
         let total_size = total.unwrap_or_else(|| tmp_file.as_ref().and_then(|f| std::fs::metadata(f).ok()).map(|m| m.len() as i64).unwrap_or(0));
@@ -515,7 +780,6 @@ impl WebDav {
         let act = self.track("enviando", &name, total_size, true);
         *act.path.lock().unwrap() = Some(p.clone());
         let cancel = act.cancel.clone().unwrap();
-        let key = if self.ctx.config_cifrar() { self.ctx.chave_cifra() } else { None };
         let ref_chat = self.ctx.canal_para(&p).await;
         let n_partes = ((total_size as usize + PART_SIZE - 1) / PART_SIZE).max(1);
         let mut parts: Vec<Part> = Vec::new();
@@ -548,22 +812,25 @@ impl WebDav {
                 // slices of it at the same time (each slice is one message and one index part).
                 if tmp_file.is_none() {
                     let tf = self.ctx.pasta_cache().join("temp").join(format!("put-{}.bin", rand_hex(6)));
-                    if let Some(d) = tf.parent() { let _ = std::fs::create_dir_all(d); }
-                    let mut f = match std::fs::File::create(&tf) { Ok(f) => f, Err(e) => return Err(e.to_string()) };
+                    if let Some(d) = tf.parent() { std::fs::create_dir_all(d).map_err(|e| http_507(e.to_string()))?; }
+                    let mut f = std::fs::File::create(&tf).map_err(|e| http_507(e.to_string()))?;
                     use std::io::Write;
-                    let mut escrito = 0i64;
+                    let total_u = total_size.max(0) as u64;
+                    let mut escrito = 0u64;
                     loop {
                         if cancel.load(Ordering::SeqCst) { drop(f); let _ = std::fs::remove_file(&tf); return Err("Upload cancelled".into()); }
                         let chunk = match req.body_chunk().await {
                             Ok(Some(c)) => c,
                             Ok(None) => break,
-                            Err(e) => { drop(f); let _ = std::fs::remove_file(&tf); return Err(e); }
+                            Err(e) => { drop(f); let _ = std::fs::remove_file(&tf); return Err(http_400(e)); }
                         };
-                        if let Err(e) = f.write_all(&chunk) { drop(f); let _ = std::fs::remove_file(&tf); return Err(e.to_string()); }
-                        escrito += chunk.len() as i64;
-                        if escrito > total_size { break; }
+                        escrito = escrito.saturating_add(chunk.len() as u64);
+                        if escrito > total_u { drop(f); let _ = std::fs::remove_file(&tf); return Err(http_400("Upload exceeds Content-Length".into())); }
+                        if let Err(e) = f.write_all(&chunk) { drop(f); let _ = std::fs::remove_file(&tf); return Err(http_507(e.to_string())); }
                     }
+                    if let Err(e) = f.flush().and_then(|_| f.sync_all()) { drop(f); let _ = std::fs::remove_file(&tf); return Err(http_507(e.to_string())); }
                     drop(f);
+                    if escrito != total_u { let _ = std::fs::remove_file(&tf); return Err(http_400(format!("Incomplete upload ({} of {} bytes)", escrito, total_u))); }
                     tmp_file = Some(tf);
                 }
                 let tf = tmp_file.clone().unwrap();
@@ -597,7 +864,7 @@ impl WebDav {
                     let n = f.read(&mut tmp_buf).map_err(|e| e.to_string())?;
                     if n == 0 { None } else { Some(tmp_buf[..n].to_vec()) }
                 } else {
-                    match req.body_chunk().await { Ok(c) => c, Err(e) => return Err(e) }
+                    match req.body_chunk().await { Ok(c) => c, Err(e) => return Err(http_400(e)) }
                 };
                 let Some(mut chunk) = chunk else { break };
                 while !chunk.is_empty() {
@@ -683,6 +950,7 @@ impl WebDav {
                         if let Some(peer) = peer { let _ = crate::telegram::apagar_mensagens(&tg, peer, &ids).await; }
                     }
                 }
+                let (code, msg) = separar_erro_http(&e);
                 let cancelado_user = cancel.load(Ordering::SeqCst);
                 if cancelado_user {
                     let mut c = self.cancelados.lock().unwrap();
@@ -692,9 +960,9 @@ impl WebDav {
                     self.ctx.log(&format!("Upload cancelled: {}", p));
                     return Err((499, "Upload cancelled".into()));
                 }
-                if e.contains("cancelled") { self.ctx.log(&format!("Upload cancelled: {}", p)); return Err((499, e)); }
-                self.ctx.log(&format!("Upload failed for {}: {}", p, e));
-                Err((500, e))
+                if msg.contains("cancelled") { self.ctx.log(&format!("Upload cancelled: {}", p)); return Err((499, msg)); }
+                self.ctx.log(&format!("Upload failed for {}: {}", p, msg));
+                Err((code, msg))
             }
         }
     }
@@ -855,7 +1123,7 @@ impl WebDav {
     }
 
     async fn mkcol(&self, req: &mut Req) -> Result<(), (u16, String)> {
-        let _ = req.read_body_all().await;
+        req.read_body_all().await.map_err(|e| (400, e))?;
         {
             let mut ix = self.ctx.index.lock().unwrap();
             if ix.get(&req.path).is_some() { return Err((405, "Already exists".into())); }
@@ -873,7 +1141,8 @@ impl WebDav {
             let after = &dest_header[i + 3..];
             after.find('/').map(|j| &after[j..]).unwrap_or("/")
         } else { dest_header.as_str() };
-        let dest = crate::util::norm(&pct_decode(dest_path.split('?').next().unwrap_or("/")));
+        let dest_path = dest_path.split('?').next().unwrap_or("/");
+        let dest = caminho_webdav(dest_path).map_err(|e| (400, e))?;
         let overwrite = req.header("overwrite").map(|v| !v.eq_ignore_ascii_case("f")).unwrap_or(true);
         let existed = self.ctx.index.lock().unwrap().get(&dest).is_some();
         let (removed, is_copy) = {
@@ -888,21 +1157,27 @@ impl WebDav {
     }
 
     async fn lock(&self, req: &mut Req) -> Result<(), (u16, String)> {
-        let _ = req.read_body_all().await;
-        {
-            let mut ix = self.ctx.index.lock().unwrap();
-            if ix.get(&req.path).is_none() {
-                let parent = ix.get(&parent_of(&req.path));
-                if matches!(parent, Some(nd) if nd.is_dir()) {
-                    let _ = ix.put_file(&req.path, 0, Vec::new(), now_ms());
-                }
-            }
-        }
-        let token = format!("opaquelocktoken:{}", uuid_like());
-        let xml = format!("<?xml version=\"1.0\" encoding=\"utf-8\"?><D:prop xmlns:D=\"DAV:\"><D:lockdiscovery><D:activelock><D:locktype><D:write/></D:locktype><D:lockscope><D:exclusive/></D:lockscope><D:depth>0</D:depth><D:timeout>Second-3600</D:timeout><D:locktoken><D:href>{}</D:href></D:locktoken></D:activelock></D:lockdiscovery></D:prop>", token);
+        req.read_body_all().await.map_err(|e| (400, e))?;
+        let token = {
+            let ix = self.ctx.index.lock().unwrap();
+            preparar_lock(&ix, &self.locks, &req.path, now_ms())?
+        };
+        let token_xml = esc_xml(&token);
+        let xml = format!("<?xml version=\"1.0\" encoding=\"utf-8\"?><D:prop xmlns:D=\"DAV:\"><D:lockdiscovery><D:activelock><D:locktype><D:write/></D:locktype><D:lockscope><D:exclusive/></D:lockscope><D:depth>0</D:depth><D:timeout>Second-3600</D:timeout><D:locktoken><D:href>{}</D:href></D:locktoken></D:activelock></D:lockdiscovery></D:prop>", token_xml);
         let h = [("Content-Type", "application/xml; charset=utf-8".to_string()), ("Lock-Token", format!("<{}>", token))];
         respond(&mut req.stream, 200, &h, xml.as_bytes(), false).await;
         Ok(())
+    }
+
+    async fn unlock(&self, req: &mut Req) -> Result<(), (u16, String)> {
+        let raw = req.header("lock-token").unwrap_or("").trim();
+        let token = raw.trim_start_matches('<').trim_end_matches('>');
+        if self.locks.release(&req.path, token, now_ms()) {
+            respond(&mut req.stream, 204, &[], b"", false).await;
+            Ok(())
+        } else {
+            Err((409, "Lock token does not match".into()))
+        }
     }
 }
 
@@ -935,4 +1210,272 @@ pub fn cancelar_transferencia(dav: &Option<Arc<WebDav>>, id: &str) -> bool {
     let Some(c) = &a.cancel else { return false };
     c.store(true, Ordering::SeqCst);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::index::{Chat, IndexStore};
+    use crate::telegram::{validar_trecho, ErroLeitura as EL};
+    use std::path::PathBuf;
+    use tokio::net::{TcpListener, TcpStream};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("t2d-webdav-test-{}-{}-{}", tag, std::process::id(), rand_hex(6)));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    fn test_engine(dir: &std::path::Path, cfg: Config) -> Arc<Engine> {
+        Engine::new(
+            dir.to_path_buf(), PathBuf::from("rclone.exe"), PathBuf::from("winfsp.msi"), cfg,
+            Box::new(|| {}), Box::new(|_| {}), tokio::runtime::Handle::current(),
+        )
+    }
+
+    async fn req_teste(raw: &[u8], chunked: bool, cl: Option<usize>) -> Req {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        drop(client);
+        Req {
+            method: "PUT".into(), path: "/x".into(), headers: HashMap::new(), leftover: raw.to_vec(), stream,
+            chunked, content_length: cl, body_read: false, chunk_left: 0, need_chunk_crlf: false,
+        }
+    }
+
+    #[test]
+    fn encryption_locked_fails_closed_for_upload_key() {
+        assert_eq!(chave_para_envio(true, None).unwrap_err().0, 423);
+        assert_eq!(chave_para_envio(true, Some([7u8; 32])).unwrap(), Some([7u8; 32]));
+        assert_eq!(chave_para_envio(false, None).unwrap(), None);
+    }
+
+    #[test]
+    fn webdav_paths_reject_windows_reserved_and_unsafe_names() {
+        assert_eq!(caminho_webdav("/").unwrap(), "/");
+        assert_eq!(caminho_webdav("/pasta/").unwrap(), "/pasta");
+        assert_eq!(caminho_webdav("/pasta/arquivo%20bom.txt").unwrap(), "/pasta/arquivo bom.txt");
+        assert_eq!(caminho_webdav("/caf%C3%A9.txt").unwrap(), "/café.txt");
+        let bad = [
+            "", "/a//b", "/a/../b", "/a/./b", "/%00x", "/a%1Fb", "/CON", "/con.txt", "/NUL .txt",
+            "/COM1", "/lpt9.log", "/conin$", "/a:b", "/a%3Fb", "/a%2Ab", "/a%7Cb", "/a%22b", "/a%3Cb",
+            "/a.%20", "/a.", "/a%20", "/%ZZ", "/a%2", "/%FF", "relative/path", "//",
+        ];
+        for p in bad { assert!(caminho_webdav(p).is_err(), "unsafe path was accepted: {}", p); }
+        let long = format!("/{}", "a".repeat(256));
+        assert!(caminho_webdav(&long).is_err());
+    }
+
+    #[test]
+    fn range_parser_is_strict() {
+        assert_eq!(parse_range("bytes=0-4", 10), Ok((0, 4)));
+        assert_eq!(parse_range("bytes=5-", 10), Ok((5, 9)));
+        assert_eq!(parse_range("bytes=-3", 10), Ok((7, 9)));
+        assert_eq!(parse_range("bytes=0-99", 10), Ok((0, 9)));
+        for bad in ["bytes=0-1,5-6", "bytes=abc-def", "bytes=10-5", "bytes=10-", "bytes=-0", "items=0-1", "bytes=", "bytes=-"] {
+            assert!(parse_range(bad, 10).is_err(), "bad range accepted: {}", bad);
+        }
+        assert!(parse_range("bytes=0-0", 0).is_err());
+    }
+
+    #[test]
+    fn content_length_parser_is_checked_and_capped() {
+        let mut h = HashMap::new();
+        assert_eq!(parse_content_length(&h), Ok(None));
+        h.insert("content-length".into(), "10".into());
+        assert_eq!(parse_content_length(&h), Ok(Some(10)));
+        for bad in ["-1", "abc", "10, 10", ""] {
+            h.insert("content-length".into(), bad.into());
+            assert_eq!(parse_content_length(&h).unwrap_err().0, 400, "bad content-length {}", bad);
+        }
+        h.insert("content-length".into(), (MAX_UPLOAD_BYTES + 1).to_string());
+        assert_eq!(parse_content_length(&h).unwrap_err().0, 413);
+        h.clear();
+        h.insert("transfer-encoding".into(), "chunked".into());
+        assert_eq!(parse_content_length(&h), Ok(None));
+        h.insert("content-length".into(), "3".into());
+        assert_eq!(parse_content_length(&h).unwrap_err().0, 400);
+        h.clear();
+        h.insert("transfer-encoding".into(), "gzip".into());
+        assert_eq!(parse_content_length(&h).unwrap_err().0, 400);
+    }
+
+    #[test]
+    fn etag_handles_multibyte_kind_and_proppatch_uses_an_allowlist() {
+        let node = Node {
+            path: "/x".into(), kind: "file".into(), size: 1,
+            parts: vec![Part { msg_id: 1, size: 1, chat: Some(Chat { kind: "é".into(), ..Default::default() }), ..Default::default() }],
+            ..Default::default()
+        };
+        assert_eq!(etag_node(&node), "\"x.1-1\"");
+        let body = br#"<D:propertyupdate xmlns:D="DAV:"><D:set><D:prop><Win32LastModifiedTime>x</Win32LastModifiedTime><foo&bar/><win32fileattributes/></D:prop></D:set></D:propertyupdate>"#;
+        assert_eq!(propriedades_proppatch(body), vec!["Win32LastModifiedTime".to_string(), "Win32FileAttributes".to_string()]);
+        assert!(propriedades_proppatch(b"<D:prop><x><y&z></D:prop>").is_empty());
+    }
+
+    #[test]
+    fn short_or_empty_reads_are_transient_never_missing() {
+        let part = Part { msg_id: 5, size: 100, ..Default::default() };
+        assert!(validar_trecho(&part, 0, &[0u8; 100]).is_ok());
+        assert!(validar_trecho(&part, 50, &[0u8; 50]).is_ok());
+        let short = validar_trecho(&part, 0, &[0u8; 50]).unwrap_err();
+        assert!(short.transitorio() && !short.faltando());
+        let empty = validar_trecho(&part, 0, &[]).unwrap_err();
+        assert!(empty.transitorio() && !empty.faltando());
+        assert!(matches!(validar_trecho(&part, 100, &[]), Err(EL::OutOfRange(_))));
+        assert!(matches!(validar_trecho(&part, 99, &[0u8; 1]), Ok(())));
+        assert!(validar_trecho(&part, 99, &[]).unwrap_err().transitorio());
+    }
+
+    #[tokio::test]
+    async fn chunked_parser_rejects_truncation_bad_terminators_and_streams_bounded_pieces() {
+        let mut r = req_teste(b"5\r\nhello\r\n0\r\n\r\n", true, None).await;
+        assert_eq!(r.body_chunk().await.unwrap(), Some(b"hello".to_vec()));
+        assert_eq!(r.body_chunk().await.unwrap(), None);
+
+        let mut r = req_teste(b"5\r\nhello", true, None).await;
+        assert_eq!(r.body_chunk().await.unwrap(), Some(b"hello".to_vec()));
+        assert!(r.body_chunk().await.is_err(), "truncated chunked body must not end normally");
+
+        let mut r = req_teste(b"5\r\nhelloXX0\r\n\r\n", true, None).await;
+        assert!(r.body_chunk().await.unwrap().is_some());
+        assert!(r.body_chunk().await.is_err(), "bad CRLF terminator must fail");
+
+        let mut r = req_teste(b"zz\r\n", true, None).await;
+        assert!(r.body_chunk().await.is_err());
+        let mut r = req_teste(b"ffffffffffffffff\r\n", true, None).await;
+        assert!(r.body_chunk().await.is_err(), "huge chunk must be rejected before allocation");
+
+        let payload = vec![b'a'; MAX_CHUNK_PIECE + 400];
+        let mut raw = format!("{:x}\r\n", payload.len()).into_bytes();
+        raw.extend_from_slice(&payload);
+        raw.extend_from_slice(b"\r\n0\r\n\r\n");
+        let mut r = req_teste(&raw, true, None).await;
+        let first = r.body_chunk().await.unwrap().unwrap();
+        assert_eq!(first.len(), MAX_CHUNK_PIECE, "chunk data must be streamed in bounded pieces");
+        let second = r.body_chunk().await.unwrap().unwrap();
+        assert_eq!(second.len(), 400);
+        assert_eq!(r.body_chunk().await.unwrap(), None);
+
+        let mut r = req_teste(b"abc", false, Some(10)).await;
+        assert_eq!(r.body_chunk().await.unwrap(), Some(b"abc".to_vec()));
+        assert!(r.body_chunk().await.is_err(), "early EOF with Content-Length must fail");
+    }
+
+    #[tokio::test]
+    async fn temp_upload_writer_removes_partial_body_on_truncation() {
+        let dir = temp_dir("partial");
+        let tf = dir.join("put-test.bin");
+        let mut r = req_teste(b"5\r\nhello", true, None).await;
+        let err = ler_corpo_para_arquivo(&mut r, &tf).await.unwrap_err();
+        assert_eq!(err.0, 400);
+        assert!(!tf.exists(), "partial temp file must be removed");
+
+        let mut r = req_teste(b"5\r\nhello\r\n0\r\n\r\n", true, None).await;
+        assert_eq!(ler_corpo_para_arquivo(&mut r, &tf).await.unwrap(), 5);
+        assert_eq!(std::fs::read(&tf).unwrap(), b"hello");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn read_body_all_rejects_oversized_small_bodies() {
+        let raw = vec![b'a'; MAX_BODY_ALL + 1024];
+        let mut r = req_teste(&raw, false, Some(raw.len())).await;
+        assert!(r.read_body_all().await.is_err());
+    }
+
+    #[test]
+    fn lock_never_creates_index_nodes_and_expires() {
+        let dir = temp_dir("lock");
+        let mut ix = IndexStore::new(dir.join("indice.json"), None);
+        let before = ix.to_json()["nodes"].clone();
+        let locks = LockTable::new();
+        let t = now_ms();
+        let token = preparar_lock(&ix, &locks, "/ghost.txt", t).unwrap();
+        assert!(ix.get("/ghost.txt").is_none(), "LOCK must not create an index node");
+        assert_eq!(ix.to_json()["nodes"], before);
+        assert_eq!(preparar_lock(&ix, &locks, "/ghost.txt", t + 1).unwrap_err().0, 423);
+        assert_eq!(preparar_lock(&ix, &locks, "/missing/ghost.txt", t + 1).unwrap_err().0, 409);
+        assert!(locks.release("/ghost.txt", &token, t + 2));
+        let token2 = preparar_lock(&ix, &locks, "/ghost.txt", t + 3).unwrap();
+        assert_eq!(preparar_lock(&ix, &locks, "/ghost.txt", t + 10).unwrap_err().0, 423);
+        assert!(preparar_lock(&ix, &locks, "/ghost.txt", t + 3 + LOCK_TTL_MS + 1).is_ok(), "expired lock must be forgotten");
+        assert!(!locks.release("/ghost.txt", &token2, t + 20), "old token must not release a replacement lock");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn read_failure_and_get_never_remove_index_node_or_other_parts() {
+        let dir = temp_dir("read-fail");
+        let eng = test_engine(&dir, Config::load(&dir));
+        let parts = vec![
+            Part { msg_id: 1, size: 100, ..Default::default() },
+            Part { msg_id: 2, size: 100, ..Default::default() },
+        ];
+        { let mut ix = eng.index.lock().unwrap(); ix.put_file("/two.bin", 200, parts, now_ms()).unwrap(); }
+        let before = eng.index.lock().unwrap().to_json()["nodes"].clone();
+        tratar_falha_leitura(&eng, "/two.bin", &EL::Missing("Message not found".into()));
+        tratar_falha_leitura(&eng, "/two.bin", &EL::Transient("timeout".into()));
+        {
+            let ix = eng.index.lock().unwrap();
+            assert_eq!(ix.stats().files, 1);
+            assert_eq!(ix.get("/two.bin").unwrap().parts.len(), 2);
+            assert_eq!(ix.to_json()["nodes"], before);
+        }
+        let dav = WebDav::new(eng.clone());
+        let mut req = req_teste(b"", false, None).await;
+        req.method = "GET".into();
+        req.path = "/two.bin".into();
+        let _ = dav.get(&mut req, false).await;
+        let ix = eng.index.lock().unwrap();
+        assert_eq!(ix.stats().files, 1);
+        assert_eq!(ix.get("/two.bin").unwrap().parts.len(), 2, "GET failure must not delete the other part");
+        drop(ix);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn put_handler_rejects_truncated_chunked_body_with_400_and_no_index_entry() {
+        let dir = temp_dir("put-trunc");
+        let eng = test_engine(&dir, Config::load(&dir));
+        let dav = WebDav::new(eng.clone());
+        let mut req = req_teste(b"5\r\nhello", true, None).await;
+        req.path = "/bad.bin".into();
+        let res = dav.put(&mut req).await;
+        assert_eq!(res.unwrap_err().0, 400);
+        assert!(eng.index.lock().unwrap().get("/bad.bin").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn put_handler_fails_closed_when_encryption_key_is_locked() {
+        let dir = temp_dir("put-locked");
+        let mut cfg = Config::load(&dir);
+        cfg.set("cifrar", true);
+        cfg.save();
+        let eng = test_engine(&dir, Config::load(&dir));
+        let dav = WebDav::new(eng.clone());
+        let mut req = req_teste(b"secret", false, Some(6)).await;
+        req.path = "/secret.txt".into();
+        let res = dav.put(&mut req).await;
+        assert_eq!(res.unwrap_err().0, 423);
+        assert!(eng.index.lock().unwrap().get("/secret.txt").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn teracopy_named_file_is_not_silently_successful() {
+        let dir = temp_dir("teracopy");
+        let eng = test_engine(&dir, Config::load(&dir));
+        let dav = WebDav::new(eng.clone());
+        let mut req = req_teste(b"abc", false, Some(3)).await;
+        req.path = "/TeraCopyTestFile-1".into();
+        let res = dav.put(&mut req).await;
+        assert!(res.is_err(), "old probe must not return a silent 201 success");
+        assert!(eng.index.lock().unwrap().get("/TeraCopyTestFile-1").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
