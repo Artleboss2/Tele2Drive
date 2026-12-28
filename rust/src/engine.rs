@@ -67,6 +67,10 @@ pub struct Engine {
     pub pool_pacer_main: Arc<Pacer>,
     pub pool_gate_main: Arc<FloodGate>,
     pub pool_main_busy: Arc<tokio::sync::Semaphore>,
+    // helper bot creation (BotFather) in progress
+    pub pool_bots_criando: AtomicBool,
+    pub pool_bots_prog: Mutex<Value>,
+    pub pool_bots_aviso: Mutex<String>,
 }
 
 fn humanizar_info(enabled: bool, level: &str) -> Value {
@@ -113,6 +117,7 @@ impl Engine {
             pool_workers: Mutex::new(Vec::new()), pool_errors: Mutex::new(HashMap::new()), pool_next: AtomicUsize::new(0),
             pool_login: tokio::sync::Mutex::new(None), pool_login_ui: Mutex::new(Value::Null),
             pool_pacer_main, pool_gate_main, pool_main_busy: Arc::new(tokio::sync::Semaphore::new(1)),
+            pool_bots_criando: AtomicBool::new(false), pool_bots_prog: Mutex::new(Value::Null), pool_bots_aviso: Mutex::new(String::new()),
         });
         // debounce index save (400 ms) and mark the channel backup as needed
         let e2 = eng.clone();
@@ -571,10 +576,14 @@ impl Engine {
         Ok(())
     }
 
+    fn sessao_em_disco(&self) -> bool {
+        self.data_dir.join("session.json").exists() || self.data_dir.join("session.json.bak").exists()
+    }
+
     pub async fn resume(self: &Arc<Self>) {
-        let tem = self.api_key().is_some() && self.cfg(|c| c.str("session_marker").is_some()) && self.data_dir.join("session.json").exists();
+        let tem = self.api_key().is_some() && self.cfg(|c| c.str("session_marker").is_some()) && self.sessao_em_disco();
         if !tem {
-            self.log(&format!("No saved login (key: {}, session: {}). Showing login.", if self.api_key().is_some() { "ok" } else { "missing" }, if self.data_dir.join("session.json").exists() { "ok" } else { "empty" }));
+            self.log(&format!("No saved login (key: {}, session: {}). Showing login.", if self.api_key().is_some() { "ok" } else { "missing" }, if self.sessao_em_disco() { "ok" } else { "empty" }));
             self.set_status("desconectado");
             return;
         }
@@ -602,6 +611,7 @@ impl Engine {
                     self.log("Telegram ended this session (removed under Devices?). Sign in again.");
                     self.cfg_set(|c| { c.set("session", ""); c.remove("session_marker"); });
                     let _ = std::fs::remove_file(self.data_dir.join("session.json"));
+                    let _ = std::fs::remove_file(self.data_dir.join("session.json.bak"));
                     self.set_status("desconectado");
                     return;
                 }
@@ -1008,7 +1018,7 @@ impl Engine {
     pub async fn set_api_key(self: &Arc<Self>, id: String, hash: String) -> Result<Value, String> {
         let (api_id, api_hash) = config::validate_api_key(&id, &hash)?;
         let mudou = self.cfg(|c| c.str("apiId") != Some(api_id.to_string()) || c.str("apiHash") != Some(api_hash.clone()));
-        if mudou && self.data_dir.join("session.json").exists() { self.logout().await?; }
+        if mudou && self.sessao_em_disco() { self.logout().await?; }
         let id_s = api_id.to_string();
         self.cfg_set(|c| { c.set("apiId", id_s); c.set("apiHash", api_hash); });
         self.emit();
@@ -1018,7 +1028,7 @@ impl Engine {
     pub async fn clear_api_key(self: &Arc<Self>) -> Result<Value, String> {
         if self.cfg(|c| c.str("apiId").is_none() && c.str("apiHash").is_none()) { return Ok(json!(true)); }
         self.cfg_set(|c| { c.remove("apiId"); c.remove("apiHash"); });
-        if self.data_dir.join("session.json").exists() { self.logout().await?; } else { self.emit(); }
+        if self.sessao_em_disco() { self.logout().await?; } else { self.emit(); }
         Ok(json!(true))
     }
 
@@ -1221,6 +1231,7 @@ impl Engine {
         let _ = std::fs::remove_file(self.data_dir.join("indice.json"));
         let _ = std::fs::remove_file(self.arq_base());
         let _ = std::fs::remove_file(self.data_dir.join("session.json"));
+        let _ = std::fs::remove_file(self.data_dir.join("session.json.bak"));
         self.index.lock().unwrap().reset();
         *self.user.lock().unwrap() = None;
         self.set_status("desconectado");
