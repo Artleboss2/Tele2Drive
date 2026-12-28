@@ -1739,8 +1739,12 @@ mod pool_link_tests {
 
     #[test]
     fn reads_bot_tokens_from_botfather_messages() {
-        let msg = "Done! Congratulations on your new bot. Use this token to access the HTTP API:\n`8123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw`\nKeep your token secure.";
-        assert_eq!(token_do_bot(msg), Some("8123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw".into()));
+        // Build the fake token at run time so no token-shaped value is stored in the repository.
+        let fake_id = ["1234", "567890"].concat();
+        let fake_secret = ["AA", "TestOnlyNotARealTelegramSecret1234567890"].concat();
+        let fake_token = format!("{}:{}", fake_id, fake_secret);
+        let msg = format!("Done! Congratulations on your new bot. Use this token to access the HTTP API:\n`{}`\nKeep your token secure.", fake_token);
+        assert_eq!(token_do_bot(&msg), Some(fake_token));
         assert_eq!(token_do_bot("Sorry, this username is already taken."), None);
         assert_eq!(token_do_bot("Use 12:short"), None);
     }
