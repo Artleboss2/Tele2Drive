@@ -4,7 +4,7 @@
 use crate::crypto::Cifrador;
 use crate::index::{Chat, Part};
 use crate::pacing::{FloodGate, Pacer};
-use crate::util::now_ms;
+use crate::util::{now_ms, rand_hex};
 pub use grammers_client::client::{LoginToken, PasswordToken};
 use grammers_client::media::Media;
 use grammers_client::message::InputMessage;
@@ -12,7 +12,9 @@ use grammers_client::peer::{Peer, User};
 use grammers_client::tl;
 use grammers_client::{Client, InvocationError, SenderPool, SignInError};
 use grammers_session::types::{ChannelKind, PeerAuth, PeerId, PeerInfo, PeerRef, UpdateState, UpdatesState};
+use grammers_session::updates::UpdatesLike;
 use grammers_session::{Session, SessionData};
+use tokio::sync::mpsc;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::future::Future;
@@ -54,26 +56,50 @@ struct SessData {
 pub struct FileSession {
     path: PathBuf,
     data: Mutex<SessData>,
+    write_lock: Mutex<()>,
+}
+
+fn ler_sessao(path: &std::path::Path) -> Option<SessFile> {
+    let txt = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<SessFile>(&txt).ok()
+}
+
+fn gravar_sincrono(path: &std::path::Path, bytes: &[u8]) -> bool {
+    use std::io::Write;
+    let Ok(mut f) = std::fs::File::create(path) else { return false; };
+    if f.write_all(bytes).is_err() { return false; }
+    f.sync_all().is_ok()
 }
 
 impl FileSession {
     pub fn load(path: PathBuf) -> Arc<FileSession> {
         let def = SessionData::default();
-        let mut data = SessData { home_dc: def.home_dc, dc_options: def.dc_options, peer_infos: HashMap::new(), updates_state: UpdatesState::default() };
-        if let Ok(txt) = std::fs::read_to_string(&path) {
-            if let Ok(sf) = serde_json::from_str::<SessFile>(&txt) {
-                data.home_dc = sf.home_dc;
-                for d in sf.dc_options { data.dc_options.insert(d.id, d); }
-                for p in sf.peer_infos { data.peer_infos.insert(p.id(), p); }
-                data.updates_state = sf.updates_state;
-            }
+        // If the main file is missing or damaged (for example after the app was closed while
+        // saving it), fall back to the last good copy kept in session.json.bak.
+        let mut recuperou = false;
+        let mut sf = ler_sessao(&path);
+        if sf.is_none() {
+            sf = ler_sessao(&path.with_extension("json.bak"));
+            recuperou = sf.is_some();
         }
-        Arc::new(FileSession { path, data: Mutex::new(data) })
+        let mut data = SessData { home_dc: def.home_dc, dc_options: def.dc_options, peer_infos: HashMap::new(), updates_state: UpdatesState::default() };
+        if let Some(sf) = sf {
+            data.home_dc = sf.home_dc;
+            for d in sf.dc_options { data.dc_options.insert(d.id, d); }
+            for p in sf.peer_infos { data.peer_infos.insert(p.id(), p); }
+            data.updates_state = sf.updates_state;
+        }
+        let fs = Arc::new(FileSession { path, data: Mutex::new(data), write_lock: Mutex::new(()) });
+        if recuperou { fs.persist(); }
+        fs
     }
 
     pub fn persist(&self) {
+        // Two tasks can save the session at the same time (network task and pool/shutdown code);
+        // the lock keeps one write from replacing another one's temporary file.
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let sf = {
-            let d = self.data.lock().unwrap();
+            let d = self.data.lock().unwrap_or_else(|e| e.into_inner());
             SessFile {
                 home_dc: d.home_dc,
                 dc_options: d.dc_options.values().cloned().collect(),
@@ -81,9 +107,18 @@ impl FileSession {
                 updates_state: d.updates_state.clone(),
             }
         };
-        if let Ok(txt) = serde_json::to_string(&sf) {
-            let tmp = self.path.with_extension("json.tmp");
-            if std::fs::write(&tmp, txt).is_ok() { let _ = std::fs::rename(&tmp, &self.path); }
+        let Ok(txt) = serde_json::to_string(&sf) else { return; };
+        let tmp = self.path.with_extension("json.tmp");
+        let bak = self.path.with_extension("json.bak");
+        if !gravar_sincrono(&tmp, txt.as_bytes()) { return; }
+        // Keep the previous good file as a backup before swapping in the new one.
+        if let Ok(antigo) = std::fs::read(&self.path) {
+            if serde_json::from_slice::<SessFile>(&antigo).is_ok() {
+                let _ = gravar_sincrono(&bak, &antigo);
+            }
+        }
+        if std::fs::rename(&tmp, &self.path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 }
@@ -161,14 +196,22 @@ pub struct TgClient {
     pub api_hash: String,
 }
 
-pub async fn connect(session: Arc<FileSession>, api_id: i32, api_hash: String) -> Result<TgClient, String> {
+fn conectar_com_updates(session: Arc<FileSession>, api_id: i32, api_hash: String) -> (TgClient, mpsc::Receiver<UpdatesLike>) {
     let pool = SenderPool::new(session.clone(), api_id);
     let SenderPool { runner, handle, updates } = pool;
     tokio::spawn(async move { runner.run().await; });
-    let mut updates = updates;
-    tokio::spawn(async move { while updates.recv().await.is_some() {} });
     let client = Client::new(handle);
-    Ok(TgClient { client, session, api_id, api_hash })
+    (TgClient { client, session, api_id, api_hash }, updates)
+}
+
+pub fn drenar_updates(mut updates: mpsc::Receiver<UpdatesLike>) {
+    tokio::spawn(async move { while updates.recv().await.is_some() {} });
+}
+
+pub async fn connect(session: Arc<FileSession>, api_id: i32, api_hash: String) -> Result<TgClient, String> {
+    let (tg, updates) = conectar_com_updates(session, api_id, api_hash);
+    drenar_updates(updates);
+    Ok(tg)
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, Default)]
@@ -407,7 +450,7 @@ async fn cache_channel(tg: &TgClient, info: &ChannelInfo) {
     }
 }
 
-async fn cache_channel_hash(tg: &TgClient, id: i64, hash: i64) {
+pub(crate) async fn cache_channel_hash(tg: &TgClient, id: i64, hash: i64) {
     if let Some(pid) = PeerId::channel(id) {
         let pi = PeerInfo::Channel { id, auth: Some(PeerAuth::from_hash(hash)), kind: Some(ChannelKind::Broadcast) };
         let _ = tg.session.cache_peer(pi).await;
@@ -453,7 +496,7 @@ fn extrair_hash_do_canal(updates: &tl::enums::Updates, channel_id: i64) -> Optio
     None
 }
 
-async fn hash_nos_dialogos(tg: &TgClient, channel_id: i64) -> Option<i64> {
+pub(crate) async fn hash_nos_dialogos(tg: &TgClient, channel_id: i64) -> Option<i64> {
     let mut it = tg.client.iter_dialogs();
     let mut n = 0;
     while let Ok(Some(d)) = it.next().await {
@@ -485,35 +528,69 @@ async fn exportar_convite(dono: &TgClient, info: &ChannelInfo) -> Result<String,
 }
 
 /// Returns (can post, user access_hash) for a member of the channel, or None if not in it.
-async fn participante(dono: &TgClient, peer: PeerRef, user_id: i64) -> Result<Option<(bool, i64)>, String> {
-    let mut it = dono.client.iter_participants(peer);
-    while let Some(p) = it.next().await.map_err(|e| traduz(&e.to_string()))? {
-        if p.user.id().bare_id() == Some(user_id) {
-            let access_hash = match &p.user.raw {
-                tl::enums::User::User(u) => u.access_hash.unwrap_or(0),
-                _ => 0,
-            };
-            let posta = match &p.role {
-                grammers_client::peer::Role::Creator(c) => c.permissions().post_messages(),
-                grammers_client::peer::Role::Admin(a) => a.permissions().post_messages(),
-                _ => false,
-            };
-            return Ok(Some((posta, access_hash)));
+async fn participante(dono: &TgClient, info: &ChannelInfo, user_id: i64, user_hash: Option<i64>) -> Result<Option<(bool, i64)>, String> {
+    // Direct lookup first (used on every restart now that the user's access hash is saved). It
+    // also finds admins that the "recent members" list can leave out, such as admin bots.
+    if let Some(uh) = user_hash.filter(|h| *h != 0) {
+        let req = tl::functions::channels::GetParticipant {
+            channel: input_channel(info)?,
+            participant: tl::enums::InputPeer::User(tl::types::InputPeerUser { user_id, access_hash: uh }),
+        };
+        match dono.client.invoke(&req).await {
+            Ok(tl::enums::channels::ChannelParticipant::Participant(p)) => {
+                let posta = match &p.participant {
+                    tl::enums::ChannelParticipant::Creator(c) => match &c.admin_rights { tl::enums::ChatAdminRights::Rights(r) => r.post_messages },
+                    tl::enums::ChannelParticipant::Admin(a) => match &a.admin_rights { tl::enums::ChatAdminRights::Rights(r) => r.post_messages },
+                    _ => false,
+                };
+                let access_hash = p.users.iter().find_map(|u| match u {
+                    tl::enums::User::User(x) if x.id == user_id => x.access_hash,
+                    _ => None,
+                }).unwrap_or(uh);
+                return Ok(Some((posta, access_hash)));
+            }
+            Err(e) => {
+                let m = e.to_string().to_uppercase();
+                if m.contains("USER_NOT_PARTICIPANT") || m.contains("PARTICIPANT_ID_INVALID") { return Ok(None); }
+                // Any other error (for example an outdated access hash): check the member lists.
+            }
+        }
+    }
+    // Recent members first, then the admin list: Telegram can leave admins (and bots) out of the
+    // recent list, which made saved accounts look missing after a restart.
+    for filtro in [tl::enums::ChannelParticipantsFilter::ChannelParticipantsRecent, tl::enums::ChannelParticipantsFilter::ChannelParticipantsAdmins] {
+        let mut it = dono.client.iter_participants(peer_do_channel(info)?).filter(filtro);
+        let mut n = 0usize;
+        while let Some(p) = it.next().await.map_err(|e| traduz(&e.to_string()))? {
+            n += 1;
+            if n > 2000 { break; }
+            if p.user.id().bare_id() == Some(user_id) {
+                let access_hash = match &p.user.raw {
+                    tl::enums::User::User(u) => u.access_hash.unwrap_or(0),
+                    _ => 0,
+                };
+                let posta = match &p.role {
+                    grammers_client::peer::Role::Creator(c) => c.permissions().post_messages(),
+                    grammers_client::peer::Role::Admin(a) => a.permissions().post_messages(),
+                    _ => false,
+                };
+                return Ok(Some((posta, access_hash)));
+            }
         }
     }
     Ok(None)
 }
 
 /// Makes sure `worker` is a member of the owner's channel and can post there (promotes it when
-/// needed). Returns the channel access hash of the worker account.
-pub async fn garantir_membro_admin(dono: &TgClient, info: &ChannelInfo, worker: &TgClient, user_id: i64, hash_salvo: Option<&str>) -> Result<String, String> {
+/// needed). Returns (channel access hash of the worker account, user access hash).
+pub async fn garantir_membro_admin(dono: &TgClient, info: &ChannelInfo, worker: &TgClient, user_id: i64, hash_salvo: Option<&str>, user_hash_salvo: i64) -> Result<(String, i64), String> {
     let channel_id: i64 = info.id.parse().map_err(|_| "Bad channel id".to_string())?;
     let dono_peer = peer_do_channel(info)?;
     let mut w_hash: Option<i64> = hash_salvo.and_then(|h| h.parse::<i64>().ok()).filter(|h| *h != 0);
     if w_hash.is_none() {
         if let Some(h) = hash_nos_dialogos(worker, channel_id).await { w_hash = Some(h); }
     }
-    let mut part = participante(dono, dono_peer, user_id).await?;
+    let mut part = participante(dono, info, user_id, Some(user_hash_salvo)).await?;
     if part.is_none() {
         // Not a member yet (or was removed): the owner creates an invite link and the worker joins.
         let link = exportar_convite(dono, info).await?;
@@ -533,7 +610,7 @@ pub async fn garantir_membro_admin(dono: &TgClient, info: &ChannelInfo, worker: 
         }
         // Telegram can take a moment to list the new member in the participant list.
         for _ in 0..8 {
-            part = participante(dono, dono_peer, user_id).await?;
+            part = participante(dono, info, user_id, None).await?;
             if part.is_some() { break; }
             tokio::time::sleep(std::time::Duration::from_millis(700)).await;
         }
@@ -560,7 +637,261 @@ pub async fn garantir_membro_admin(dono: &TgClient, info: &ChannelInfo, worker: 
             .map_err(|e| traduz(&e.to_string()))?;
     }
     cache_channel_hash(worker, channel_id, w_hash).await;
-    Ok(w_hash.to_string())
+    Ok((w_hash.to_string(), access_hash))
+}
+
+// ---------- Account pool: helper bot accounts created with @BotFather ----------
+// A helper account is a Telegram bot. The main account asks @BotFather for a new bot (no phone
+// number needed) and adds the bot to the private channel directly as an admin that can only post
+// (Telegram does not let bots join channels as members). The bot then signs in with its token
+// like any extra account and uploads with its own Balanced pace.
+
+fn resumo_botfather(texto: &str) -> String {
+    let t = texto.split_whitespace().collect::<Vec<_>>().join(" ");
+    if t.is_empty() {
+        return "BotFather did not answer.".into();
+    }
+    if t.chars().count() > 220 {
+        format!("{}...", t.chars().take(220).collect::<String>())
+    } else {
+        t
+    }
+}
+
+/// Extracts a bot token ("123456789:AAE...") from BotFather's reply.
+pub fn token_do_bot(texto: &str) -> Option<String> {
+    for palavra in texto.split_whitespace() {
+        let p = palavra.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != ':' && c != '_' && c != '-');
+        let Some((a, b)) = p.split_once(':') else { continue; };
+        if a.len() >= 6 && a.chars().all(|c| c.is_ascii_digit())
+            && b.len() >= 20 && b.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Some(p.to_string());
+        }
+    }
+    None
+}
+
+/// Finds a Telegram user (or bot) by username: returns (user id, access hash).
+pub async fn resolver_usuario(tg: &TgClient, username: &str, exigir_bot: bool) -> Result<(i64, i64), String> {
+    let nome = username.trim().trim_start_matches('@').to_string();
+    if nome.is_empty() { return Err("Empty username.".into()); }
+    let r = tg.client.invoke(&tl::functions::contacts::ResolveUsername { username: nome.clone(), referer: None })
+        .await.map_err(|e| traduz(&e.to_string()))?;
+    let rp = match r { tl::enums::contacts::ResolvedPeer::Peer(p) => p };
+    for u in rp.users {
+        if let tl::enums::User::User(u) = u {
+            let hash = u.access_hash.unwrap_or(0);
+            if u.id != 0 && hash != 0 && (!exigir_bot || u.bot) {
+                return Ok((u.id, hash));
+            }
+        }
+    }
+    Err(format!("Telegram did not find @{}.", nome))
+}
+
+async fn botfather_peer(dono: &TgClient) -> Result<PeerRef, String> {
+    let (id, hash) = resolver_usuario(dono, "BotFather", true).await.map_err(|_| "Could not find @BotFather in Telegram.".to_string())?;
+    Ok(PeerRef { id: PeerId::user(id).ok_or_else(|| "Bad user id".to_string())?, auth: PeerAuth::from_hash(hash) })
+}
+
+/// Waits until @BotFather sends a message newer than `depois` and returns its text.
+async fn bf_responder(dono: &TgClient, peer: PeerRef, depois: i32, tentativas: u32) -> Result<String, String> {
+    for _ in 0..tentativas.max(1) {
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        let mut novas: Vec<(i32, String)> = Vec::new();
+        let mut it = dono.client.iter_messages(peer).limit(8);
+        while let Some(m) = it.next().await.map_err(|e| traduz(&e.to_string()))? {
+            if m.outgoing() { continue; }
+            if m.id() <= depois { break; }
+            let t = m.text().to_string();
+            if !t.is_empty() { novas.push((m.id(), t)); }
+        }
+        if !novas.is_empty() {
+            // Give a possible second message (for example the token and a warning) time to arrive.
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            let mut it = dono.client.iter_messages(peer).limit(8);
+            while let Some(m) = it.next().await.map_err(|e| traduz(&e.to_string()))? {
+                if m.outgoing() { continue; }
+                if m.id() <= depois { break; }
+                let t = m.text().to_string();
+                if !t.is_empty() && !novas.iter().any(|(id, _)| *id == m.id()) { novas.push((m.id(), t)); }
+            }
+            novas.sort_by_key(|(id, _)| *id);
+            return Ok(novas.into_iter().map(|(_, t)| t).collect::<Vec<_>>().join("\n"));
+        }
+    }
+    Err("BotFather did not answer. Try again in a moment.".into())
+}
+
+/// Sends a message to @BotFather and returns his answer.
+async fn bf_dizer(dono: &TgClient, peer: PeerRef, texto: &str, tentativas: u32) -> Result<String, String> {
+    let msg = dono.client.send_message(peer, InputMessage::new().text(texto)).await.map_err(|e| traduz(&e.to_string()))?;
+    bf_responder(dono, peer, msg.id(), tentativas).await
+}
+
+pub struct BotCriado {
+    pub id: i64,
+    pub username: String,
+    pub token: String,
+    pub user_hash: i64,
+}
+
+/// Creates a new bot with @BotFather from the main account (no phone number needed).
+/// `resetar_conversa` sends /cancel first so a half-finished BotFather dialog cannot mix in.
+pub async fn criar_bot(dono: &TgClient, nome: &str, resetar_conversa: bool) -> Result<BotCriado, String> {
+    let bf = botfather_peer(dono).await?;
+    if resetar_conversa {
+        let _ = bf_dizer(dono, bf, "/cancel", 6).await;
+    }
+    let pede_nome = |t: &str| { let l = t.to_lowercase(); l.contains("call it") || l.contains("choose a name") || l.contains("name for your bot") };
+    let mut resp = bf_dizer(dono, bf, "/newbot", 25).await?;
+    // A late answer to /cancel can arrive first; then /newbot has to be sent again.
+    if token_do_bot(&resp).is_none() && !pede_nome(&resp) && resp.to_lowercase().contains("cancel") {
+        resp = bf_dizer(dono, bf, "/newbot", 25).await?;
+    }
+    if token_do_bot(&resp).is_none() && !pede_nome(&resp) {
+        let _ = bf_dizer(dono, bf, "/cancel", 6).await;
+        return Err(format!("BotFather: {}", resumo_botfather(&resp)));
+    }
+    let resp = bf_dizer(dono, bf, nome, 25).await?;
+    let rl = resp.to_lowercase();
+    if token_do_bot(&resp).is_none() && !rl.contains("username") {
+        let _ = bf_dizer(dono, bf, "/cancel", 6).await;
+        return Err(format!("BotFather: {}", resumo_botfather(&resp)));
+    }
+    let mut username = String::new();
+    let mut token = String::new();
+    for _ in 0..6 {
+        let u = format!("t2d_{}_bot", rand_hex(4));
+        let resp = bf_dizer(dono, bf, &u, 25).await?;
+        if let Some(t) = token_do_bot(&resp) {
+            token = t;
+            username = u;
+            break;
+        }
+        let rl = resp.to_lowercase();
+        let tentar_outro = rl.contains("taken") || rl.contains("already") || rl.contains("try something different")
+            || (rl.contains("choose") && rl.contains("username"));
+        if !tentar_outro {
+            let _ = bf_dizer(dono, bf, "/cancel", 6).await;
+            return Err(format!("BotFather: {}", resumo_botfather(&resp)));
+        }
+    }
+    if token.is_empty() {
+        let _ = bf_dizer(dono, bf, "/cancel", 6).await;
+        return Err("Telegram did not accept any helper username. Try again.".into());
+    }
+    // The new bot must be visible to Telegram before it can be added to the channel.
+    let mut achou: Option<(i64, i64)> = None;
+    for _ in 0..10 {
+        if let Ok(x) = resolver_usuario(dono, &username, true).await { achou = Some(x); break; }
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    }
+    let Some((id, user_hash)) = achou else {
+        return Err(format!("BotFather created @{} but Telegram does not list it yet. Try again in a minute, or delete it in @BotFather.", username));
+    };
+    Ok(BotCriado { id, username, token, user_hash })
+}
+
+/// Gives a bot account the right to post in the owner's channel (bots cannot join as members).
+pub async fn admin_bot(dono: &TgClient, info: &ChannelInfo, user_id: i64, access_hash: i64) -> Result<(), String> {
+    if access_hash == 0 { return Err("Telegram did not share the bot details.".into()); }
+    let dono_peer = peer_do_channel(info)?;
+    let user_ref = PeerRef {
+        id: PeerId::user(user_id).ok_or_else(|| "Bad user id".to_string())?,
+        auth: PeerAuth::from_hash(access_hash),
+    };
+    dono.client.set_admin_rights(dono_peer, user_ref)
+        .post_messages(true)
+        .rank("Tele2Drive")
+        .await
+        .map_err(|e| traduz(&e.to_string()))?;
+    Ok(())
+}
+
+/// Makes sure a helper bot can post in the owner's channel (adds it as admin again when needed).
+/// Returns (channel access hash of the bot session, bot user access hash).
+pub async fn garantir_bot_admin(dono: &TgClient, info: &ChannelInfo, worker: &TgClient, user_id: i64, username: &str, hash_salvo: Option<&str>) -> Result<(String, i64), String> {
+    let channel_id: i64 = info.id.parse().map_err(|_| "Bad channel id".to_string())?;
+    if username.is_empty() { return Err("The helper account has no username. Remove it and create another.".into()); }
+    let (bid, bhash) = resolver_usuario(dono, username, true).await
+        .map_err(|_| format!("Helper account @{} was not found on Telegram. Remove it and create another.", username))?;
+    if bid != user_id {
+        return Err(format!("@{}, saved with another account id, is not this helper account anymore. Remove it and create another.", username));
+    }
+    admin_bot(dono, info, bid, bhash).await
+        .map_err(|e| format!("Telegram did not accept @{} as a channel admin: {}", username, e))?;
+    let mut w_hash: Option<i64> = hash_salvo.and_then(|h| h.parse::<i64>().ok()).filter(|h| *h != 0);
+    if w_hash.is_none() {
+        for _ in 0..10 {
+            if let Some(h) = hash_nos_dialogos(worker, channel_id).await { w_hash = Some(h); break; }
+            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        }
+    }
+    let Some(w_hash) = w_hash else {
+        return Err("Could not read this helper account's access to the channel. Remove it and create another.".into());
+    };
+    cache_channel_hash(worker, channel_id, w_hash).await;
+    Ok((w_hash.to_string(), bhash))
+}
+
+/// Signs a helper bot in with its token and saves its session. Returns the connection and its
+/// update queue, so the caller can read the channel access hash from the first channel update.
+pub async fn bot_entrar(sess: Arc<FileSession>, api_id: i32, api_hash: String, token: &str) -> Result<(TgClient, TgUser, mpsc::Receiver<UpdatesLike>), String> {
+    let (tg, updates) = conectar_com_updates(sess, api_id, api_hash.clone());
+    match tg.client.bot_sign_in(token, &api_hash).await {
+        Ok(_) => {
+            tg.session.persist();
+            match get_me(&tg).await {
+                Ok(me) => Ok((tg, me, updates)),
+                Err(e) => { tg.client.disconnect(); Err(e) }
+            }
+        }
+        Err(e) => { tg.client.disconnect(); Err(traduz(&e.to_string())) }
+    }
+}
+
+/// Waits up to `espera` for an update that carries the channel `channel_id` (as seen by this
+/// session) and returns the channel access hash. Bots cannot use messages.getDialogs, so their
+/// own access hash for the channel only arrives inside updates about the channel.
+pub async fn esperar_hash_do_canal(rx: &mut mpsc::Receiver<UpdatesLike>, channel_id: i64, espera: std::time::Duration) -> Option<i64> {
+    let fim = tokio::time::Instant::now() + espera;
+    loop {
+        loop {
+            match rx.try_recv() {
+                Ok(UpdatesLike::Updates(u)) => {
+                    if let Some(h) = extrair_hash_do_canal(&u, channel_id) { return Some(h); }
+                }
+                Ok(_) => {}
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => return None,
+            }
+        }
+        let resta = fim.saturating_duration_since(tokio::time::Instant::now());
+        if resta.is_zero() { return None; }
+        match tokio::time::timeout(resta, rx.recv()).await {
+            Ok(Some(UpdatesLike::Updates(u))) => {
+                if let Some(h) = extrair_hash_do_canal(&u, channel_id) { return Some(h); }
+            }
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => return None,
+        }
+    }
+}
+
+/// Posts a tiny temporary message in the channel so a helper bot receives an update carrying the
+/// channel, then deletes it. Returns false when the message could not be deleted.
+pub async fn cutucar_canal(dono: &TgClient, info: &ChannelInfo) -> Result<bool, String> {
+    let peer = peer_do_channel(info)?;
+    let msg = dono.client.send_message(peer, InputMessage::new().text("Tele2Drive helper setup")).await.map_err(|e| traduz(&e.to_string()))?;
+    let id = msg.id();
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    for tentativa in 0..3 {
+        if dono.client.delete_messages(peer, &[id]).await.is_ok() { return Ok(true); }
+        tokio::time::sleep(std::time::Duration::from_millis(800 * (tentativa + 1) as u64)).await;
+    }
+    Ok(false)
 }
 
 /// Makes an extra account leave the channel (used when removing it from the pool).
@@ -584,9 +915,9 @@ pub async fn sair_do_canal(tg: &TgClient, channel_id: i64, channel_hash: i64) ->
 
 /// Owner-side removal of an account from the channel, used when its session cannot sign in.
 /// Returns true when the account was found in the channel and removed.
-pub async fn remover_do_canal(dono: &TgClient, info: &ChannelInfo, user_id: i64) -> Result<bool, String> {
+pub async fn remover_do_canal(dono: &TgClient, info: &ChannelInfo, user_id: i64, user_hash: i64) -> Result<bool, String> {
     let dono_peer = peer_do_channel(info)?;
-    let Some((_, access_hash)) = participante(dono, dono_peer, user_id).await? else { return Ok(false); };
+    let Some((_, access_hash)) = participante(dono, info, user_id, Some(user_hash)).await? else { return Ok(false); };
     if access_hash == 0 { return Err("Telegram did not share the account details.".into()); }
     let user_ref = PeerRef {
         id: PeerId::user(user_id).ok_or_else(|| "Bad user id".to_string())?,
@@ -943,7 +1274,7 @@ pub fn info_midia(m: &grammers_client::message::Message) -> Option<MidiaInfo> {
 
 #[cfg(test)]
 mod pool_link_tests {
-    use super::invite_hash;
+    use super::{invite_hash, token_do_bot, FileSession};
 
     #[test]
     fn reads_private_channel_invite_links() {
@@ -952,5 +1283,31 @@ mod pool_link_tests {
         assert_eq!(invite_hash("+AbCdEf123"), Some("AbCdEf123".into()));
         assert_eq!(invite_hash("https://t.me/tele2drive"), None);
         assert_eq!(invite_hash(""), None);
+    }
+
+    #[test]
+    fn reads_bot_tokens_from_botfather_messages() {
+        let msg = "Done! Congratulations on your new bot. Use this token to access the HTTP API:\n`8123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw`\nKeep your token secure.";
+        assert_eq!(token_do_bot(msg), Some("8123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw".into()));
+        assert_eq!(token_do_bot("Sorry, this username is already taken."), None);
+        assert_eq!(token_do_bot("Use 12:short"), None);
+    }
+
+    #[test]
+    fn session_recovers_from_backup_when_main_file_is_damaged() {
+        use grammers_session::Session;
+        let dir = std::env::temp_dir().join(format!("t2d-sess-test-{}", crate::util::rand_hex(5)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.json");
+        let sess = FileSession::load(path.clone());
+        sess.persist(); // first good file
+        sess.persist(); // first good file becomes session.json.bak
+        assert!(path.with_extension("json.bak").exists());
+        std::fs::write(&path, "{broken").unwrap();
+        let again = FileSession::load(path.clone());
+        assert_eq!(again.home_dc_id().unwrap(), sess.home_dc_id().unwrap());
+        // the recovered copy replaces the damaged file
+        assert!(serde_json::from_str::<super::SessFile>(&std::fs::read_to_string(&path).unwrap()).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
