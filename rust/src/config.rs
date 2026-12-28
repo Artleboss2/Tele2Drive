@@ -162,6 +162,12 @@ impl Config {
 
 pub fn app_version() -> &'static str { APP_VERSION }
 
+/// Protects arbitrary bytes with Windows DPAPI for the current user (used by encrypted session files).
+pub fn dpapi_protect(data: &[u8]) -> Result<Vec<u8>, String> { dpapi(true, data) }
+
+/// Reverses `dpapi_protect` for the current Windows user.
+pub fn dpapi_unprotect(data: &[u8]) -> Result<Vec<u8>, String> { dpapi(false, data) }
+
 pub fn cifrar_segredo(v: &str) -> Result<String, String> {
     let enc = dpapi(true, v.as_bytes())?;
     Ok(base64::engine::general_purpose::STANDARD.encode(enc))
