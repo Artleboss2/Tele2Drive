@@ -6,12 +6,13 @@ const crypto = require('crypto');
 const { IndexStore } = require('./index-store');
 const { TelegramStorage } = require('./telegram');
 const { DriveServer } = require('./webdav');
-const { Mounter, winfspInstalled, freeLetters, limparCacheAntigo } = require('./mount');
+const { cleanDriveName, Mounter, winfspInstalled, freeLetters, limparCacheAntigo } = require('./mount');
 const { lerChaveEmbutida } = require('./chave-api');
 const QRCode = require('qrcode');
 const { importarConversas, mesclarIndices, migrarCategorias, reconciliarMensagensPrincipal } = require('./sync');
 const { Pastas } = require('./pastas');
 const { Miniaturas } = require('./miniaturas');
+const { HUMANIZE_PROFILES, HUMANIZE_OFF_PARALLEL, normalizeHumanizeConfig } = require('./humanize');
 const cifra = require('./cifra');
 
 function normalizaTelefone(p) {
@@ -82,6 +83,8 @@ class Engine {
       channel: this.config.channel ? { title: this.config.channel.title } : null,
       mounted: this.mounter.letter ? { letter: this.mounter.letter, mode: this.mounter.mode } : null,
       letter: this.config.letter || 'T',
+      driveName: cleanDriveName(this.config.driveName),
+      humanizar: this._humanizarInfo(),
       cacheSizeGB: this.config.cacheSizeGB || 10,
       modoEnvio: this.config.modoEnvio === 'cache' ? 'cache' : 'direto',
       pastaCache: this._pastaCache(),
@@ -110,13 +113,13 @@ class Engine {
     const lista = [...this.server.active.values()]
       .filter((a) => a.type !== 'baixando' || (a.name !== mini && a.done >= 8 * 1024 * 1024))
       // plain objects only: the renderer gets this over IPC and a function would break the clone
-      .map((a) => ({ id: a.id, type: a.type, name: a.name, done: a.done, total: a.total, cancelavel: typeof a.cancelar === 'function' }));
+      .map((a) => ({ id: a.id, type: a.type, name: a.name, done: a.done, total: a.total, started: a.started || null, cancelavel: typeof a.cancelar === 'function' }));
     // Cache mode: files rclone still holds in its disk cache (waiting for write-back or retrying).
     // The one being uploaded right now is already in server.active above, so skip it here.
     const emVoo = new Set([...this.server.active.values()].filter((a) => a.type === 'enviando' && a.path).map((a) => a.path));
     for (const q of this._filaRclone || []) {
       if (q.uploading || emVoo.has('/' + q.name)) continue;
-      lista.push({ id: `rc:${q.name}`, type: 'enviando', name: q.name, done: 0, total: q.size, cancelavel: true });
+      lista.push({ id: `rc:${q.name}`, type: 'enviando', name: q.name, done: 0, total: q.size, started: null, cancelavel: true });
     }
     return lista;
   }
@@ -181,8 +184,10 @@ class Engine {
     const k = this._api();
     if (!k) throw new Error('App key not configured.');
     const lim = this._limitePrevias();
-    this.tg = new TelegramStorage({ apiId: k.apiId, apiHash: k.apiHash, session: session === undefined ? this.config.session : session, log: this.log, cacheDir: lim > 0 ? path.join(this._pastaCache(), 'previas') : null });
+    const h = this._humanizarInfo();
+    this.tg = new TelegramStorage({ apiId: k.apiId, apiHash: k.apiHash, session: session === undefined ? this.config.session : session, log: this.log, cacheDir: lim > 0 ? path.join(this._pastaCache(), 'previas') : null, humanizar: { enabled: h.enabled, level: h.level } });
     if (this.tg.previas) this.tg.previas.limite = lim * 1024 * 1024;
+    this.log(`Humanized sending: ${h.enabled ? 'on (' + h.label.toLowerCase() + ' pace)' : 'off'}.`);
     this._carregarChave();
   }
 
@@ -434,8 +439,30 @@ class Engine {
     if (this.onLoggedIn) this.onLoggedIn();
   }
 
+  /** Restaura o índice local a partir do indice-base.json quando o indice.json sumiu, corrompeu ou está vazio. */
+  _restaurarIndiceDaBase() {
+    const base = this._lerBase();
+    if (!base || !Array.isArray(base.nodes) || !base.nodes.length) return false;
+    try {
+      if (fs.existsSync(this.index.file)) fs.copyFileSync(this.index.file, `${this.index.file}.corrupt-${Date.now()}`);
+    } catch {}
+    this.index.fromJSON(base);
+    this.index.saveNow();
+    this.log(`Local index was missing or unreadable: restored ${this.index.stats().files} files from indice-base.json.`);
+    return true;
+  }
+
   async _loadIndex(fresh) {
-    const hasLocal = this.index.load();
+    let hasLocal = this.index.load();
+    if (!hasLocal && !fresh) hasLocal = this._restaurarIndiceDaBase();
+    if (hasLocal && !fresh) {
+      // Índice recém-esvaziado (sem revisão nem metadados) ao lado de uma base válida: recupera os
+      // nomes em vez de reler o índice do canal, o que perdia os nomes reais das pastas e arquivos.
+      const st = this.index.stats();
+      if (!st.files && !st.dirs && this.index.rev === 0 && !Object.keys(this.index.meta || {}).length) {
+        if (this._restaurarIndiceDaBase()) hasLocal = true;
+      }
+    }
     if (fresh) { if (!hasLocal) this.index.saveNow(); return; }
     try {
       const remoto = await this.tg.findLatestIndex(hasLocal ? this.config.lastBackupMsgId : null);
@@ -673,7 +700,7 @@ class Engine {
       const pref = this.config.letter || 'T';
       if (!livres.includes(pref) && livres.length) { this.config.letter = livres.includes('T') ? 'T' : livres[livres.length - 1]; this.saveConfig(this.config); }
     }
-    const r = await this.mounter.mount({ letter: this.config.letter || 'T', port: this.server.port, token: this.token, label: 'Tele2Drive', cacheSizeGB: this.config.cacheSizeGB, comCache: this.config.modoEnvio === 'cache' });
+    const r = await this.mounter.mount({ letter: this.config.letter || 'T', port: this.server.port, token: this.token, label: cleanDriveName(this.config.driveName), cacheSizeGB: this.config.cacheSizeGB, comCache: this.config.modoEnvio === 'cache' });
     this.status = 'montado';
     if (r.mode === 'rclone' && this.config.miniaturas !== false) this.miniaturas.iniciar();
     this._iniciarFilaRclone();
@@ -695,10 +722,11 @@ class Engine {
         for (const p of ps) { const st = await fs.promises.stat(path.join(d, p)).catch(() => null); if (st && st.mtimeMs > maior) { maior = st.mtimeMs; manter = p; } }
       }
       const dirs = new Set([path.join(this.mounter.cacheDir), path.join(this.dataDir, 'cache')]);
-      let total = { apagados: 0, bytes: 0, mantidas: 0 };
-      for (const d of dirs) { const r = await limparCacheAntigo(d, manter); total.apagados += r.apagados; total.bytes += r.bytes; total.mantidas += r.mantidas; }
+      let total = { apagados: 0, bytes: 0, mantidas: 0, incertas: 0 };
+      for (const d of dirs) { const r = await limparCacheAntigo(d, manter); total.apagados += r.apagados; total.bytes += r.bytes; total.mantidas += r.mantidas; total.incertas += r.incertas || 0; }
       if (total.apagados) this.log(`Disk space freed: ${(total.bytes / 1073741824).toFixed(1)} GB of old cache deleted.`);
       if (total.mantidas) this.log(`${total.mantidas} old cache folder(s) have unfinished uploads; kept on disk.`);
+      if (total.incertas) this.log(`${total.incertas} old cache folder(s) could not be verified safely; kept on disk.`);
       await fs.promises.rm(path.join(this.dataDir, 'temp'), { recursive: true, force: true }).catch(() => {});
     } catch (e) { this.log('Could not clean the old cache:', e.message); }
   }
@@ -725,6 +753,35 @@ class Engine {
     if (!ligado) this.miniaturas.parar();
     else if (this.mounter.mode === 'rclone') this.miniaturas.iniciar(2000);
     this._emit();
+  }
+
+  /** Sets the drive's name in File Explorer. Returns true if the drive must be remounted. */
+  setDriveName(name) {
+    const novo = cleanDriveName(name);
+    if (cleanDriveName(this.config.driveName) === novo) return false;
+    this.config.driveName = novo;
+    this.saveConfig(this.config);
+    this._emit();
+    return !!this.mounter.letter && this.mounter.mode === 'rclone';
+  }
+
+  /** Envio humanizado: { enabled, level, label, parallel } a partir da configuração (ligado + equilibrado por padrão). */
+  _humanizarInfo() {
+    const c = normalizeHumanizeConfig({ enabled: this.config.humanizar !== false, level: this.config.humanizarRitmo });
+    const p = HUMANIZE_PROFILES[c.level];
+    return { enabled: c.enabled, level: c.level, label: p.label, parallel: c.enabled ? p.parallel : HUMANIZE_OFF_PARALLEL };
+  }
+
+  /** Muda o envio humanizado para o próximo pedaço ou mensagem; não precisa remontar a unidade. */
+  setHumanizar({ enabled, level } = {}) {
+    if (enabled !== undefined) this.config.humanizar = !!enabled;
+    if (level !== undefined) this.config.humanizarRitmo = normalizeHumanizeConfig({ level }).level;
+    this.saveConfig(this.config);
+    const info = this._humanizarInfo();
+    if (this.tg) this.tg.setHumanizar({ enabled: info.enabled, level: info.level });
+    this.log(`Humanized sending: ${info.enabled ? 'on (' + info.label + ')' : 'off'}.`);
+    this._emit();
+    return info;
   }
 
   setCacheSize(gb) {
