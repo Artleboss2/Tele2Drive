@@ -9,6 +9,7 @@ mod engine;
 mod index;
 mod mount;
 mod pacing;
+mod pool;
 mod previas;
 mod renderer_assets;
 mod telegram;
@@ -56,7 +57,8 @@ const BRIDGE_JS: &str = r#"
     'cancelarTransferencia','montar','desmontar','instalarWinfsp','abrirUnidade','letras','backup','conversas',
     'salvarSync','sincronizar','buscarMudancas','reativarPasta','esquecerPasta','sair','abrirDados','opcoes',
     'salvarOpcoes','escolherPastaCache','validarChaveApi','salvarChaveApi','limparChaveApi','cifraLigar',
-    'cifraDesligar','cifraDesbloquear','cifraTrocar','verificarAtualizacao','ignorarAtualizacao','abrirAtualizacao'];
+    'cifraDesligar','cifraDesbloquear','cifraTrocar','verificarAtualizacao','ignorarAtualizacao','abrirAtualizacao',
+    'poolAtivar','poolEnviarCodigo','poolEntrar','poolSenha','poolCancelarLogin','poolRemover'];
   var api = {};
   names.forEach(function(n){ api[n] = function(){ return call(n, Array.prototype.slice.call(arguments)); }; });
   api.aoErro = function(fn){ handlers.erro.push(fn); };
@@ -191,6 +193,12 @@ async fn handle_ipc(engine: Arc<Engine>, ch: &str, args: Value) -> Result<Value,
         "cifraDesligar" => Ok(engine.desligar_cifra()),
         "cifraDesbloquear" => { let senha = arg_str(0).unwrap_or_default(); engine.desbloquear_cifra(&senha) }
         "cifraTrocar" => { let atual = arg_str(0).unwrap_or_default(); let nova = arg_str(1).unwrap_or_default(); engine.trocar_senha_cifra(&atual, &nova) }
+        "poolAtivar" => { let ativo = args.get(0).and_then(|v| v.as_bool()).unwrap_or(false); engine.pool_ativar(ativo).await }
+        "poolEnviarCodigo" => { let phone = arg_str(0).unwrap_or_default(); engine.pool_login_iniciar(phone).await }
+        "poolEntrar" => { let code = arg_str(0).unwrap_or_default(); engine.pool_login_codigo(code).await }
+        "poolSenha" => { let pw = arg_str(0).unwrap_or_default(); engine.pool_login_senha(pw).await }
+        "poolCancelarLogin" => { engine.pool_login_cancelar().await; Ok(json!(true)) }
+        "poolRemover" => { let id = arg_str(0).unwrap_or_default(); engine.pool_remover(&id).await }
         "verificarAtualizacao" => {
             let forcar = args.get(0).and_then(|v| v.as_bool()).unwrap_or(false);
             let e = engine.clone();
