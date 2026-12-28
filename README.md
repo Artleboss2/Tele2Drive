@@ -76,7 +76,10 @@ your PC", click **More info › Run anyway** (the program has no paid code-signi
   the uploads between them: uploads take turns between the accounts and every account keeps the
   Balanced pace. Every account stays slow and safe while large copies finish faster. Large files are sent
   as part messages by different accounts; a temporary copy is kept in the cache folder while they
-  send and deleted when the upload finishes. Rust edition only, in **Options → Multiple accounts**.
+  send and deleted when the upload finishes. No other phone number? Tele2Drive can create helper
+  accounts for you: it asks @BotFather for Telegram bots (no phone number needed), adds them to
+  the channel and uses them like any extra account. Rust edition only, in **Options → Multiple
+  accounts**.
 - **Sync schedule:** every 5 minutes up to once a day, or daily at a time you choose.
 - **Files of any size:** split into parts of up to 2 GB without you noticing.
 - **Move, rename and copy without re-uploading anything:** only the index changes.
@@ -268,6 +271,16 @@ pool upload a temporary copy of the file is kept in the cache folder (`Tele2Driv
 default) and deleted when the upload ends; if that folder does not have enough free space, one
 account streams the file normally. If a pool account fails, the file is sent again with the main
 account.
+
+No phone number is needed for helper accounts: the main account asks @BotFather for new bots
+(Telegram allows 20 bots per account and may ask to wait after several in a row), adds each bot
+to the channel as an admin that can only post (Telegram does not let bots join channels as
+members), signs the bot in with its token and saves its session in `Tele2Drive-dados\accounts\`
+like any other pool account. A helper bot gets its own Balanced pace and upload limit, exactly
+like an account added with a phone number. Sessions are saved atomically and a backup copy
+(`session.json.bak`, and the same for pool accounts) is used automatically if the main file is
+missing or damaged, and saved accounts are rechecked directly by their saved user id and hash on
+every start.
 
 ## Project structure
 
