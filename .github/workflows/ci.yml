@@ -24,6 +24,9 @@ jobs:
         with:
           node-version: 22
 
+      - name: Secret scan
+        run: node build/check-secrets.js
+
       - name: Rust check
         working-directory: rust
         run: cargo check --release --locked
