@@ -58,7 +58,7 @@ const BRIDGE_JS: &str = r#"
     'salvarSync','sincronizar','buscarMudancas','reativarPasta','esquecerPasta','sair','abrirDados','opcoes',
     'salvarOpcoes','escolherPastaCache','validarChaveApi','salvarChaveApi','limparChaveApi','cifraLigar',
     'cifraDesligar','cifraDesbloquear','cifraTrocar','verificarAtualizacao','ignorarAtualizacao','abrirAtualizacao',
-    'poolAtivar','poolEnviarCodigo','poolEntrar','poolSenha','poolCancelarLogin','poolRemover','poolCriarBots'];
+    'poolAtivar','poolEnviarCodigo','poolEntrar','poolSenha','poolCancelarLogin','poolRemover','poolCriarBots','poolImportarBots'];
   var api = {};
   names.forEach(function(n){ api[n] = function(){ return call(n, Array.prototype.slice.call(arguments)); }; });
   api.aoErro = function(fn){ handlers.erro.push(fn); };
@@ -200,6 +200,7 @@ async fn handle_ipc(engine: Arc<Engine>, ch: &str, args: Value) -> Result<Value,
         "poolCancelarLogin" => { engine.pool_login_cancelar().await; Ok(json!(true)) }
         "poolRemover" => { let id = arg_str(0).unwrap_or_default(); engine.pool_remover(&id).await }
         "poolCriarBots" => { let n = args.get(0).and_then(|v| v.as_u64()).unwrap_or(1) as usize; engine.pool_criar_bots(n).await }
+        "poolImportarBots" => engine.pool_importar_bots().await,
         "verificarAtualizacao" => {
             let forcar = args.get(0).and_then(|v| v.as_bool()).unwrap_or(false);
             let e = engine.clone();
