@@ -5,12 +5,14 @@ use crate::crypto::Cifrador;
 use crate::index::{Chat, Part};
 use crate::pacing::{FloodGate, Pacer};
 use crate::util::{now_ms, rand_hex};
+use aes_gcm::aead::{Aead, KeyInit, Payload as AeadPayload};
+use aes_gcm::{Aes256Gcm, Nonce};
 pub use grammers_client::client::{LoginToken, PasswordToken};
 use grammers_client::media::Media;
 use grammers_client::message::InputMessage;
 use grammers_client::peer::{Peer, User};
 use grammers_client::tl;
-use grammers_client::{Client, InvocationError, SenderPool, SignInError};
+use grammers_client::{Client, SenderPool, SignInError};
 use grammers_session::types::{ChannelKind, PeerAuth, PeerId, PeerInfo, PeerRef, UpdateState, UpdatesState};
 use grammers_session::updates::UpdatesLike;
 use grammers_session::{Session, SessionData};
@@ -58,7 +60,7 @@ struct SessData {
 }
 
 pub struct FileSession {
-    path: PathBuf,
+    path: Mutex<PathBuf>,
     data: Mutex<SessData>,
     write_lock: Mutex<()>,
 }
@@ -133,10 +135,10 @@ impl FileSession {
             for p in sf.peer_infos { data.peer_infos.insert(p.id(), p); }
             data.updates_state = sf.updates_state;
         }
-        let fs = Arc::new(FileSession { path, data: Mutex::new(data), write_lock: Mutex::new(()) });
+        let fs = Arc::new(FileSession { path: Mutex::new(path.clone()), data: Mutex::new(data), write_lock: Mutex::new(()) });
         // Migrate old plaintext sessions, repair a missing/corrupt primary or an invalid backup,
         // and re-encrypt a legacy plaintext .bak as soon as the session is opened.
-        let bak_invalido = match std::fs::read(sessao_bak_de(&fs.path)) {
+        let bak_invalido = match std::fs::read(sessao_bak_de(&path)) {
             Ok(raw) => !sessao_criptografada_valida(&raw),
             Err(_) => false,
         };
@@ -144,10 +146,18 @@ impl FileSession {
         fs
     }
 
+    /// Moves this session's future saves to another file (used after a staged session swap in
+    /// the pool so the live client writes to its final path, not the pending temp file).
+    pub fn retarget(&self, novo: PathBuf) {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        *self.path.lock().unwrap_or_else(|e| e.into_inner()) = novo;
+    }
+
     pub fn persist(&self) {
         // Two tasks can save the session at the same time (network task and pool/shutdown code);
         // the lock keeps one write from replacing another one's temporary file.
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let path = self.path.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let sf = {
             let d = self.data.lock().unwrap_or_else(|e| e.into_inner());
             SessFile {
@@ -159,15 +169,15 @@ impl FileSession {
         };
         // Encrypt before touching the disk: a failure here never falls back to plaintext.
         let Some(novo) = encriptar_sessao(&sf) else { return; };
-        let tmp = sessao_tmp_de(&self.path);
-        let bak = sessao_bak_de(&self.path);
+        let tmp = sessao_tmp_de(&path);
+        let bak = sessao_bak_de(&path);
         if !gravar_sincrono(&tmp, &novo) {
             let _ = std::fs::remove_file(&tmp);
             return;
         }
         // Keep the previous good encrypted file as a backup before swapping in the new one.
         // Never copy a legacy plaintext file to .bak.
-        let antigo = std::fs::read(&self.path).ok().filter(|raw| sessao_criptografada_valida(raw));
+        let antigo = std::fs::read(&path).ok().filter(|raw| sessao_criptografada_valida(raw));
         let bak_valido = std::fs::read(&bak).ok().map(|raw| sessao_criptografada_valida(&raw)).unwrap_or(false);
         match antigo {
             Some(antigo) => {
@@ -184,7 +194,7 @@ impl FileSession {
             }
             None => {}
         }
-        if std::fs::rename(&tmp, &self.path).is_err() {
+        if std::fs::rename(&tmp, &path).is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
     }
@@ -316,7 +326,60 @@ pub fn traduz(msg: &str) -> String {
         ("AUTH_KEY_UNREGISTERED", "This session is no longer valid. Sign in again."),
     ];
     for (k, v) in map { if msg.contains(k) { return v.to_string(); } }
-    msg.to_string()
+    redigir_sensivel(msg)
+}
+
+/// Masks BotFather bot tokens (`digits:AA...`) and phone numbers before text is shown, logged or
+/// returned in an error (F-46). Preserves unrelated text.
+pub fn redigir_sensivel(texto: &str) -> String {
+    let chars: Vec<char> = texto.chars().collect();
+    let mut out = String::with_capacity(texto.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i].is_ascii_digit() {
+            let start = i;
+            let mut j = i;
+            while j < chars.len() && chars[j].is_ascii_digit() { j += 1; }
+            let digits = j - start;
+            // Bot token: 5+ digits, ':', then 20+ chars of [A-Za-z0-9_-].
+            if j < chars.len() && chars[j] == ':' {
+                let mut m = j + 1;
+                while m < chars.len() && (chars[m].is_ascii_alphanumeric() || chars[m] == '_' || chars[m] == '-') { m += 1; }
+                if digits >= 5 && m - (j + 1) >= 20 {
+                    out.push_str("[REDACTED_TOKEN]");
+                    i = m;
+                    continue;
+                }
+            }
+            let limite_ok = j == chars.len() || !chars[j].is_ascii_alphanumeric();
+            if (10..=15).contains(&digits) && limite_ok {
+                out.push_str("[REDACTED_PHONE]");
+                i = j;
+                continue;
+            }
+            out.extend(&chars[start..j]);
+            i = j;
+            continue;
+        }
+        if chars[i] == '+' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit() {
+            let mut j = i + 1;
+            let mut digits = 0usize;
+            while j < chars.len() {
+                let c = chars[j];
+                if c.is_ascii_digit() { digits += 1; j += 1; }
+                else if c == ' ' || c == '-' || c == '.' || c == '(' || c == ')' { j += 1; }
+                else { break; }
+            }
+            if digits >= 7 {
+                out.push_str("[REDACTED_PHONE]");
+                i = j;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
 }
 
 pub fn eh_erro_sessao(msg: &str) -> bool {
@@ -455,36 +518,85 @@ fn input_channel(info: &ChannelInfo) -> Result<tl::enums::InputChannel, String> 
     Ok(tl::enums::InputChannel::Channel(tl::types::InputChannel { channel_id: id, access_hash: hash }))
 }
 
-pub async fn ensure_channel(tg: &TgClient, saved: Option<(String, String, String)>) -> Result<ChannelInfo, String> {
-    if let Some((id, hash, title)) = saved {
-        let info = ChannelInfo { id, hash, title, created: false };
-        if let Ok(ic) = input_channel(&info) {
-            if tg.client.invoke(&tl::functions::channels::GetChannels { id: vec![ic] }).await.is_ok() {
-                cache_channel(tg, &info).await;
-                return Ok(info);
+/// Pure decision used by `ensure_channel` (F-13): a missing saved channel is never replaced by
+/// an automatically created channel; creation only happens on a fresh account (`saved = None`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecisaoCanal {
+    Reutilizar,
+    ErroSalvoAusente,
+    CriarNovo,
+}
+
+pub fn decidir_canal(tinha_salvo: bool, encontrado_valido: bool) -> DecisaoCanal {
+    match (tinha_salvo, encontrado_valido) {
+        (_, true) => DecisaoCanal::Reutilizar,
+        (true, false) => DecisaoCanal::ErroSalvoAusente,
+        (false, false) => DecisaoCanal::CriarNovo,
+    }
+}
+
+fn about_do_canal(f: tl::enums::messages::ChatFull) -> String {
+    match f {
+        tl::enums::messages::ChatFull::Full(f) => match f.full_chat {
+            tl::enums::ChatFull::ChannelFull(cf) => cf.about,
+            tl::enums::ChatFull::Full(c) => c.about,
+            _ => String::new(),
+        },
+    }
+}
+
+/// Returns the channel description when the channel is reachable, or None on lookup failure.
+async fn about_por_info(tg: &TgClient, info: &ChannelInfo) -> Option<String> {
+    let ic = input_channel(info).ok()?;
+    let f = tg.client.invoke(&tl::functions::channels::GetFullChannel { channel: ic }).await.ok()?;
+    Some(about_do_canal(f))
+}
+
+/// Searches ALL dialogs (paginated, no 500-entry cap) for a channel created by this account whose
+/// description carries the Tele2Drive marker. The title is not used so a renamed channel is found;
+/// the saved channel id is checked first. Returns Ok(None) when no marked channel exists.
+async fn procurar_canal_marcado(tg: &TgClient, alvo_id: Option<i64>) -> Result<Option<ChannelInfo>, String> {
+    let mut it = tg.client.iter_dialogs();
+    let mut alvo: Option<ChannelInfo> = None;
+    let mut outros: Vec<ChannelInfo> = Vec::new();
+    let mut vistos: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    while let Some(d) = it.next().await.map_err(|e| traduz(&e.to_string()))? {
+        if let Peer::Channel(ch) = &d.peer {
+            let Some(hash) = ch.raw.access_hash else { continue; };
+            if !vistos.insert(ch.raw.id) { continue; }
+            let info = ChannelInfo { id: ch.raw.id.to_string(), hash: hash.to_string(), title: ch.title().to_string(), created: false };
+            if Some(ch.raw.id) == alvo_id {
+                alvo = Some(info);
+            } else if ch.raw.creator {
+                outros.push(info);
             }
         }
     }
-    // look for an existing channel created by the app
-    {
-        let mut it = tg.client.iter_dialogs();
-        let mut found: Vec<ChannelInfo> = Vec::new();
-        let mut n = 0;
-        while let Some(d) = it.next().await.map_err(|e| e.to_string())? {
-            n += 1;
-            if n > 500 { break; }
-            if let Peer::Channel(ch) = &d.peer {
-                if ch.raw.creator && ch.raw.title == CHANNEL_TITLE {
-                    if let Some(hash) = ch.raw.access_hash {
-                        found.push(ChannelInfo { id: ch.raw.id.to_string(), hash: hash.to_string(), title: ch.raw.title.clone(), created: false });
-                    }
-                }
+    let mut candidatos: Vec<ChannelInfo> = Vec::new();
+    if let Some(a) = alvo { candidatos.push(a); }
+    candidatos.extend(outros);
+    for info in candidatos {
+        if let Some(about) = about_por_info(tg, &info).await {
+            if about.contains(CHANNEL_MARK) {
+                cache_channel(tg, &info).await;
+                return Ok(Some(info));
             }
         }
-        for info in found {
-            if let Ok(ic) = input_channel(&info) {
-                if let Ok(tl::enums::messages::ChatFull::Full(f)) = tg.client.invoke(&tl::functions::channels::GetFullChannel { channel: ic }).await {
-                    let about = match f.full_chat { tl::enums::ChatFull::ChannelFull(cf) => cf.about, tl::enums::ChatFull::Full(c) => c.about, _ => String::new() };
+    }
+    Ok(None)
+}
+
+pub async fn ensure_channel(tg: &TgClient, saved: Option<(String, String, String)>) -> Result<ChannelInfo, String> {
+    let tinha_salvo = saved.is_some();
+    let saved_id = saved.as_ref().and_then(|(id, _, _)| id.parse::<i64>().ok());
+
+    // 1. Validate the saved channel directly by id (title may have been changed by the user).
+    if let Some((id, hash, title)) = saved.clone() {
+        let info = ChannelInfo { id, hash, title, created: false };
+        if let Ok(ic) = input_channel(&info) {
+            let alcancavel = tg.client.invoke(&tl::functions::channels::GetChannels { id: vec![ic] }).await.is_ok();
+            if alcancavel {
+                if let Some(about) = about_por_info(tg, &info).await {
                     if about.contains(CHANNEL_MARK) {
                         cache_channel(tg, &info).await;
                         return Ok(info);
@@ -493,7 +605,27 @@ pub async fn ensure_channel(tg: &TgClient, saved: Option<(String, String, String
             }
         }
     }
-    // create a new one
+
+    // 2. Look for any existing marked channel in the full dialog list (covers renames and a saved
+    //    lookup failure). A lookup error is returned, never treated as "no channel".
+    let encontrado = procurar_canal_marcado(tg, saved_id).await?;
+    match decidir_canal(tinha_salvo, encontrado.is_some()) {
+        DecisaoCanal::Reutilizar => {
+            if let Some(info) = encontrado {
+                cache_channel(tg, &info).await;
+                return Ok(info);
+            }
+        }
+        DecisaoCanal::ErroSalvoAusente => {
+            return Err(format!(
+                "The saved storage channel (id {}) was not found with the Tele2Drive marker in this Telegram account. Check that you signed in to the right account and that the channel still exists; Tele2Drive did not create a new channel automatically.",
+                saved.as_ref().map(|(id, _, _)| id.as_str()).unwrap_or("?")
+            ));
+        }
+        DecisaoCanal::CriarNovo => {}
+    }
+
+    // 3. Only a fresh account (no saved channel anywhere) creates a new storage channel.
     let res = tg.client.invoke(&tl::functions::channels::CreateChannel {
         broadcast: true, megagroup: false, for_import: false, forum: false,
         title: CHANNEL_TITLE.to_string(),
@@ -582,22 +714,46 @@ pub(crate) async fn hash_nos_dialogos(tg: &TgClient, channel_id: i64) -> Option<
     None
 }
 
+/// Short-lived single-use invite parameters (F-34): expires after 10 minutes and can be used
+/// once; the link is also revoked right after the join attempt.
+pub fn parametros_convite(agora_unix: i64) -> (i32, Option<i32>) {
+    let exp = agora_unix.saturating_add(600).clamp(1, i32::MAX as i64) as i32;
+    (exp, Some(1))
+}
+
 async fn exportar_convite(dono: &TgClient, info: &ChannelInfo) -> Result<String, String> {
     let channel_id: i64 = info.id.parse().map_err(|_| "Bad channel id".to_string())?;
     let access_hash: i64 = info.hash.parse().map_err(|_| "Bad channel hash".to_string())?;
+    let (expire_date, usage_limit) = parametros_convite(now_ms() / 1000);
     let r = dono.client.invoke(&tl::functions::messages::ExportChatInvite {
         legacy_revoke_permanent: false,
         request_needed: false,
         peer: tl::enums::InputPeer::Channel(tl::types::InputPeerChannel { channel_id, access_hash }),
-        expire_date: None,
-        usage_limit: None,
-        title: None,
+        expire_date: Some(expire_date),
+        usage_limit,
+        title: Some("Tele2Drive helper".into()),
         subscription_pricing: None,
     }).await.map_err(|e| traduz(&e.to_string()))?;
     match r {
         tl::enums::ExportedChatInvite::ChatInviteExported(e) => Ok(e.link),
         _ => Err("Telegram refused to create the channel invite link.".into()),
     }
+}
+
+/// Revokes an exported invite link so it cannot be reused (F-34). Best effort: expiry and
+/// usage_limit still bound the link when Telegram refuses the revoke request.
+async fn revogar_convite(dono: &TgClient, info: &ChannelInfo, link: &str) -> bool {
+    let (Ok(channel_id), Ok(access_hash)) = (info.id.parse::<i64>(), info.hash.parse::<i64>()) else { return false; };
+    let req = tl::functions::messages::EditExportedChatInvite {
+        revoked: true,
+        peer: tl::enums::InputPeer::Channel(tl::types::InputPeerChannel { channel_id, access_hash }),
+        link: link.to_string(),
+        expire_date: None,
+        usage_limit: None,
+        request_needed: None,
+        title: None,
+    };
+    dono.client.invoke(&req).await.is_ok()
 }
 
 /// Returns (can post, user access_hash) for a member of the channel, or None if not in it.
@@ -665,10 +821,16 @@ pub async fn garantir_membro_admin(dono: &TgClient, info: &ChannelInfo, worker: 
     }
     let mut part = participante(dono, info, user_id, Some(user_hash_salvo)).await?;
     if part.is_none() {
-        // Not a member yet (or was removed): the owner creates an invite link and the worker joins.
+        // Not a member yet (or was removed): the owner creates a short single-use invite link.
         let link = exportar_convite(dono, info).await?;
-        let hash = invite_hash(&link).ok_or_else(|| "Telegram returned an invite link in an unknown format.".to_string())?;
-        match worker.client.invoke(&tl::functions::messages::ImportChatInvite { hash }).await {
+        let Some(hash) = invite_hash(&link) else {
+            let _ = revogar_convite(dono, info, &link).await;
+            return Err("Telegram returned an invite link in an unknown format.".to_string());
+        };
+        let join_r = worker.client.invoke(&tl::functions::messages::ImportChatInvite { hash }).await;
+        // Always revoke the link immediately after the join attempt, whatever its outcome (F-34).
+        let _ = revogar_convite(dono, info, &link).await;
+        match join_r {
             Ok(tl::enums::messages::ChatInviteJoinResult::Ok(ok)) => {
                 if let Some(h) = extrair_hash_do_canal(&ok.updates, channel_id) { w_hash = Some(h); }
             }
@@ -719,8 +881,9 @@ pub async fn garantir_membro_admin(dono: &TgClient, info: &ChannelInfo, worker: 
 // (Telegram does not let bots join channels as members). The bot then signs in with its token
 // like any extra account and uploads with its own Balanced pace.
 
-fn resumo_botfather(texto: &str) -> String {
-    let t = texto.split_whitespace().collect::<Vec<_>>().join(" ");
+pub fn resumo_botfather(texto: &str) -> String {
+    let limpo = redigir_sensivel(texto);
+    let t = limpo.split_whitespace().collect::<Vec<_>>().join(" ");
     if t.is_empty() {
         return "BotFather did not answer.".into();
     }
@@ -1081,7 +1244,14 @@ impl Envio {
         let mut raw = rand_u64() & 0x7FFF_FFFF_FFFF_FFFF;
         if raw == 0 { raw = 1; }
         let parallel = pacer.parallel().max(1);
-        let total_parts = ((tamanho + UP_PARTE - 1) / UP_PARTE).max(1) as i32;
+        // Authenticated ciphertext adds a 16-byte tag per 1 MiB chunk: the Telegram file size
+        // (and therefore part count) is computed from the ciphertext length, while Part.size keeps
+        // the plaintext length for offsets and validation.
+        let tam_cifrado = if chave.is_some() && tamanho > 0 {
+            let chunks = (tamanho + crate::crypto::GCM_CHUNK - 1) / crate::crypto::GCM_CHUNK;
+            tamanho.saturating_add(crate::crypto::GCM_TAG.saturating_mul(chunks))
+        } else { tamanho };
+        let total_parts = ((tam_cifrado + UP_PARTE - 1) / UP_PARTE).max(1) as i32;
         Ok(Envio {
             client, pacer, gate, peer, file_id: raw as i64, big: tamanho > UP_GRANDE, total_parts,
             nome, tam: tamanho, buf: Vec::with_capacity(UP_PARTE * 2), idx: 0, recebido: 0, enviado: 0,
@@ -1114,22 +1284,15 @@ impl Envio {
             }
             pacer.pace_part(Some(cancel.clone())).await?;
             let n = bytes.len();
-            let r = gate.run("upload.SaveFilePart", Some(cancel.clone()), || {
+            // The FloodGate owns the retry policy: FloodWait waits, permanent errors stop after
+            // one attempt, transient errors get a small bounded number of cancel-aware retries.
+            gate.run("upload.SaveFilePart", Some(cancel.clone()), || {
                 let client = client.clone();
                 let bytes = bytes.clone();
+                let cancel = cancel.clone();
                 async move {
-                    let mut last = String::new();
-                    for tentativa in 0..10 {
-                        if tentativa > 0 { tokio::time::sleep(std::time::Duration::from_millis((1000 * tentativa as u64).min(15000))).await; }
-                        match uma(&client, file_id, big, total, idx, bytes.clone()).await {
-                            Ok(_) => return Ok(()),
-                            Err(e) => {
-                                if e.to_uppercase().contains("FLOOD") || e.contains("cancelled") { return Err(e); }
-                                last = e;
-                            }
-                        }
-                    }
-                    Err(last)
+                    if cancel.load(Ordering::SeqCst) { return Err("Upload cancelled".into()); }
+                    uma(&client, file_id, big, total, idx, bytes.clone()).await.map(|_| ())
                 }
             }).await?;
             Ok((idx, n))
@@ -1174,6 +1337,11 @@ impl Envio {
         if self.cancel.load(Ordering::SeqCst) { return Err("Upload cancelled".into()); }
         if self.recebido != self.tam { return Err(format!("Incomplete upload ({} of {} bytes)", self.recebido, self.tam)); }
         if self.recebido == 0 { return Err("Empty files are not sent to Telegram".into()); }
+        // Emit the final authenticated chunk (plaintext not covered by a full 1 MiB chunk yet).
+        if let Some(c) = self.cif.as_mut() {
+            let cauda = c.finalizar();
+            if !cauda.is_empty() { self.buf.extend_from_slice(&cauda); }
+        }
         if !self.buf.is_empty() {
             let parte: Vec<u8> = std::mem::take(&mut self.buf);
             self.spawn_parte(parte);
@@ -1209,7 +1377,7 @@ impl Envio {
                 client.send_message(peer, m).await.map(|m| m.id()).map_err(|e| e.to_string())
             }
         }).await?;
-        Ok(Concluido { msg_id: msg as i64, size: self.recebido as i64, cx: self.cif.as_ref().map(|c| c.iv.clone()) })
+        Ok(Concluido { msg_id: msg as i64, size: self.recebido as i64, cx: self.cif.as_ref().map(|c| c.iv()) })
     }
 
     pub fn cancelar(&self) { self.cancel.store(true, Ordering::SeqCst); }
@@ -1301,6 +1469,51 @@ pub async fn ler_trecho(tg: &TgClient, default_peer: &PeerRef, part: &Part, offs
     Ok(out)
 }
 
+/// Reads exactly `len` raw bytes starting at an arbitrary byte offset of the message file. Used for
+/// authenticated v2 chunks, whose ciphertext offsets are not aligned to the 512 KiB download chunks.
+pub async fn ler_faixa(
+    tg: &TgClient, default_peer: &PeerRef, part: &Part, start: u64, len: u64,
+) -> Result<Vec<u8>, ErroLeitura> {
+    if len == 0 { return Ok(Vec::new()); }
+    let total = usize::try_from(len).map_err(|_| ErroLeitura::OutOfRange("Range is too large".into()))?;
+    let peer = match &part.chat {
+        Some(c) => peer_ref_de_chat(c).ok_or_else(|| ErroLeitura::Other("Unknown chat for this part".into()))?,
+        None => *default_peer,
+    };
+    let msgs = tg.client.get_messages_by_id(peer, &[part.msg_id as i32]).await.map_err(|e| ErroLeitura::Transient(e.to_string()))?;
+    let Some(Some(msg)) = msgs.into_iter().next() else { return Err(ErroLeitura::Missing("Message not found".into())); };
+    let Some(media) = msg.media() else { return Err(ErroLeitura::Missing("Message has no file".into())); };
+    if !matches!(media, Media::Document(_) | Media::Photo(_)) {
+        return Err(ErroLeitura::Unsupported("Unsupported media type for a file part".into()));
+    }
+    let bloco = 512u64 * 1024;
+    let skip = (start / bloco) as i32;
+    let mut descartar = (start % bloco) as usize;
+    let mut it = tg.client.iter_download(&media).chunk_size(512 * 1024).skip_chunks(skip);
+    let mut out: Vec<u8> = Vec::with_capacity(total);
+    while out.len() < total {
+        match it.next().await {
+            Ok(Some(b)) => {
+                if b.is_empty() { return Err(ErroLeitura::Transient("Empty download chunk".into())); }
+                let mut s: &[u8] = &b;
+                if descartar > 0 {
+                    if s.len() <= descartar { descartar -= s.len(); continue; }
+                    s = &s[descartar..];
+                    descartar = 0;
+                }
+                let falta = total - out.len();
+                out.extend_from_slice(&s[..s.len().min(falta)]);
+            }
+            Ok(None) => break,
+            Err(e) => return Err(ErroLeitura::Transient(e.to_string())),
+        }
+    }
+    if out.len() != total {
+        return Err(ErroLeitura::Transient(format!("Short read: got {} of {} bytes", out.len(), total)));
+    }
+    Ok(out)
+}
+
 /// Downloads the whole file of a message (used for index restore and folder sync).
 pub async fn baixar_mensagem(tg: &TgClient, peer: &PeerRef, msg_id: i32) -> Result<Vec<u8>, String> {
     let msgs = tg.client.get_messages_by_id(*peer, &[msg_id]).await.map_err(|e| e.to_string())?;
@@ -1320,13 +1533,39 @@ pub async fn baixar_mensagem(tg: &TgClient, peer: &PeerRef, msg_id: i32) -> Resu
 const INDEX_ENVELOPE_VERSION: u32 = 2;
 pub const INDEX_MAX_BYTES: usize = 16 * 1024 * 1024;
 const INDEX_MAX_CANDIDATES_DOWNLOAD: usize = 20;
+const INDEX_ENC_ALG: &str = "AES-256-GCM";
+
+/// Result of decoding an index snapshot envelope (F-23). `PrecisaChave` carries the minimal
+/// cleartext vault header so a fresh PC can ask for the password and retry.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ErroSnapshot {
+    PrecisaChave(Value),
+    /// Authenticated/encrypted envelope could not be opened: never skip it or fall back.
+    Cripto(String),
+    /// Malformed non-encrypted snapshot (candidate can be skipped like before).
+    Erro(String),
+}
+
+impl std::fmt::Display for ErroSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ErroSnapshot::PrecisaChave(_) => f.write_str("index snapshot needs the encryption password"),
+            ErroSnapshot::Cripto(m) | ErroSnapshot::Erro(m) => f.write_str(m),
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndiceRemoto {
     pub msg_id: i64,
-    /// None means the newest valid snapshot is not newer than the caller's known message id.
+    /// None means either up to date (encrypted=false) or an encrypted newer snapshot waits for
+    /// the encryption key (encrypted=true, vault=Some(header)).
     pub payload: Option<Value>,
     pub legacy: bool,
+    /// True when the snapshot is encrypted. When `payload` is None, `vault` holds the cleartext
+    /// vault header needed to prompt for the password.
+    pub encrypted: bool,
+    pub vault: Option<Value>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1375,21 +1614,84 @@ fn validar_payload_indice(payload: &Value) -> Result<i64, String> {
     Ok(rev)
 }
 
-/// Builds a versioned, checksummed snapshot. Keeping the payload in a separate field makes it
-/// possible to encrypt that field later without changing the envelope validation flow.
-pub fn criar_snapshot_indice(payload: &Value) -> Result<Vec<u8>, String> {
+fn b64_encode(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.decode(s).map_err(|_| "invalid base64".to_string())
+}
+
+fn aad_snapshot(rev: i64, payload_len: usize) -> Vec<u8> {
+    format!("teledisco-index|v2|{}|{}", rev, payload_len).into_bytes()
+}
+
+/// Minimal validation of the cleartext vault header carried by an encrypted snapshot.
+fn validar_cabecalho_cofre(v: &Value) -> Result<(), String> {
+    let o = v.as_object().ok_or("index vault header is not an object")?;
+    if o.get("v").and_then(|x| x.as_u64()).is_none() { return Err("index vault header has no version".into()); }
+    for k in ["id", "sal", "iv", "chave", "tag"] {
+        let s = o.get(k).and_then(|x| x.as_str()).ok_or_else(|| format!("index vault header is missing {}", k))?;
+        if s.len() > 8192 { return Err(format!("index vault header field {} is too large", k)); }
+        if k != "id" && s.is_empty() { return Err(format!("index vault header field {} is empty", k)); }
+    }
+    Ok(())
+}
+
+/// Builds a versioned, checksummed snapshot. With `chave = Some(master_key)` the payload is
+/// encrypted with AES-256-GCM and only the minimal vault header stays in cleartext (F-23);
+/// without a key the legacy plaintext envelope is produced. Encryption never silently falls
+/// back to plaintext when a key is supplied.
+pub fn criar_snapshot_indice(payload: &Value, chave: Option<&[u8; 32]>) -> Result<Vec<u8>, String> {
     let rev = validar_payload_indice(payload)?;
     let payload_bytes = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
-    let env = serde_json::json!({
-        "kind": "teledisco-index",
-        "version": INDEX_ENVELOPE_VERSION,
-        "app": "xerife-teledisco",
-        "rev": rev,
-        "savedAt": now_ms(),
-        "payloadSha256": sha256_hex(&payload_bytes),
-        "payloadSize": payload_bytes.len(),
-        "payload": payload,
-    });
+    if payload_bytes.len() > INDEX_MAX_BYTES {
+        return Err(format!("Index snapshot payload is too large ({} bytes).", payload_bytes.len()));
+    }
+    let payload_sha = sha256_hex(&payload_bytes);
+    let env = if let Some(k) = chave {
+        let cifra = payload.get("meta").and_then(|m| m.get("cifra")).cloned()
+            .ok_or("Cannot encrypt the index snapshot: the index has no encryption vault header.")?;
+        validar_cabecalho_cofre(&cifra)?;
+        let iv_raw = crate::util::rand_bytes(12);
+        if iv_raw.len() != 12 { return Err("Could not generate a snapshot IV.".into()); }
+        let cipher = Aes256Gcm::new_from_slice(k).map_err(|_| "Bad encryption key".to_string())?;
+        let aad = aad_snapshot(rev, payload_bytes.len());
+        let ct = cipher.encrypt(Nonce::from_slice(&iv_raw), AeadPayload { msg: &payload_bytes, aad: &aad })
+            .map_err(|_| "Could not encrypt the index snapshot.".to_string())?;
+        let ct_sha = sha256_hex(&ct);
+        let ct_len = ct.len();
+        serde_json::json!({
+            "kind": "teledisco-index",
+            "version": INDEX_ENVELOPE_VERSION,
+            "app": "xerife-teledisco",
+            "rev": rev,
+            "savedAt": now_ms(),
+            "payloadSha256": payload_sha,
+            "payloadSize": payload_bytes.len(),
+            "encrypted": {
+                "alg": INDEX_ENC_ALG,
+                "iv": b64_encode(&iv_raw),
+                "ciphertextSha256": ct_sha,
+                "ciphertextSize": ct_len,
+            },
+            "vault": cifra,
+            "ciphertext": b64_encode(&ct),
+        })
+    } else {
+        serde_json::json!({
+            "kind": "teledisco-index",
+            "version": INDEX_ENVELOPE_VERSION,
+            "app": "xerife-teledisco",
+            "rev": rev,
+            "savedAt": now_ms(),
+            "payloadSha256": payload_sha,
+            "payloadSize": payload_bytes.len(),
+            "payload": payload,
+        })
+    };
     let bytes = serde_json::to_vec(&env).map_err(|e| e.to_string())?;
     if bytes.len() > INDEX_MAX_BYTES { return Err(format!("Index snapshot is too large ({} bytes).", bytes.len())); }
     Ok(bytes)
@@ -1427,39 +1729,137 @@ fn validar_cabecalho_index(
     Err("index snapshot caption marker is missing or wrong".into())
 }
 
-fn decodificar_snapshot_com_limite(formato: FormatoSnapshot, bytes: &[u8], max: usize) -> Result<Value, String> {
-    if bytes.is_empty() { return Err("empty index snapshot".into()); }
-    if bytes.len() > max { return Err(format!("index snapshot is too large ({} bytes, limit {})", bytes.len(), max)); }
-    let v: Value = serde_json::from_slice(bytes).map_err(|e| format!("invalid index snapshot JSON: {}", e))?;
+fn sha_valido(s: &str) -> bool {
+    s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn decodificar_criptografado(
+    obj: &serde_json::Map<String, Value>,
+    rev: i64,
+    max: usize,
+    chave: Option<&[u8; 32]>,
+) -> Result<Value, ErroSnapshot> {
+    let cripto = |m: String| ErroSnapshot::Cripto(m);
+    let payload_size_v = obj.get("payloadSize").and_then(|x| x.as_u64())
+        .ok_or_else(|| cripto("encrypted index envelope has no payload size".into()))?;
+    if payload_size_v == 0 || payload_size_v > max as u64 {
+        return Err(cripto("encrypted index envelope declares an invalid payload size".into()));
+    }
+    let payload_size = payload_size_v as usize;
+    let expected_sha = obj.get("payloadSha256").and_then(|x| x.as_str())
+        .filter(|s| sha_valido(s))
+        .ok_or_else(|| cripto("encrypted index envelope checksum is missing or malformed".into()))?;
+    let enc = obj.get("encrypted").and_then(|x| x.as_object())
+        .ok_or_else(|| cripto("encrypted index metadata is not an object".into()))?;
+    if enc.get("alg").and_then(|x| x.as_str()) != Some(INDEX_ENC_ALG) {
+        return Err(cripto("unsupported encrypted index algorithm".into()));
+    }
+    let iv_b64 = enc.get("iv").and_then(|x| x.as_str())
+        .ok_or_else(|| cripto("encrypted index has no IV".into()))?;
+    if iv_b64.len() > 64 { return Err(cripto("encrypted index IV is malformed".into())); }
+    let iv = b64_decode(iv_b64).map_err(|_| cripto("encrypted index IV is not base64".into()))?;
+    if iv.len() != 12 { return Err(cripto("encrypted index IV has the wrong length".into())); }
+    let ct_sha = enc.get("ciphertextSha256").and_then(|x| x.as_str())
+        .filter(|s| sha_valido(s))
+        .ok_or_else(|| cripto("encrypted index ciphertext checksum is missing or malformed".into()))?;
+    let ct_decl = enc.get("ciphertextSize").and_then(|x| x.as_u64())
+        .ok_or_else(|| cripto("encrypted index has no ciphertext size".into()))?;
+    let esperado_ct = payload_size_v.saturating_add(16);
+    if ct_decl != esperado_ct || ct_decl > max as u64 {
+        return Err(cripto("encrypted index ciphertext size does not match the payload".into()));
+    }
+    let ct_b64 = obj.get("ciphertext").and_then(|x| x.as_str())
+        .ok_or_else(|| cripto("encrypted index envelope has no ciphertext".into()))?;
+    // Bound the base64 text before decoding so a hostile envelope cannot allocate more than `max`.
+    let max_b64 = ((max as u64).saturating_add(2) / 3).saturating_mul(4).saturating_add(8);
+    if ct_b64.len() as u64 > max_b64 { return Err(cripto("encrypted index ciphertext exceeds the size limit".into())); }
+    let ct = b64_decode(ct_b64).map_err(|_| cripto("encrypted index ciphertext is not base64".into()))?;
+    if ct.len() as u64 != ct_decl { return Err(cripto("encrypted index ciphertext length does not match".into())); }
+    if !sha256_hex(&ct).eq_ignore_ascii_case(ct_sha) {
+        return Err(cripto("encrypted index ciphertext checksum does not match".into()));
+    }
+    let vault = obj.get("vault").cloned().ok_or_else(|| cripto("encrypted index has no vault header".into()))?;
+    validar_cabecalho_cofre(&vault).map_err(|e| cripto(format!("invalid encrypted index vault header: {}", e)))?;
+    let Some(k) = chave else { return Err(ErroSnapshot::PrecisaChave(vault)); };
+    let cipher = Aes256Gcm::new_from_slice(k).map_err(|_| cripto("Bad encryption key".into()))?;
+    let aad = aad_snapshot(rev, payload_size);
+    let plain = cipher.decrypt(Nonce::from_slice(&iv), AeadPayload { msg: &ct, aad: &aad })
+        .map_err(|_| cripto("Could not decrypt the index snapshot (wrong encryption key or tampered data).".into()))?;
+    if plain.len() != payload_size { return Err(cripto("decrypted index payload size does not match".into())); }
+    if !sha256_hex(&plain).eq_ignore_ascii_case(expected_sha) {
+        return Err(cripto("decrypted index payload checksum does not match".into()));
+    }
+    let payload: Value = serde_json::from_slice(&plain).map_err(|e| cripto(format!("invalid decrypted index JSON: {}", e)))?;
+    let payload_rev = validar_payload_indice(&payload).map_err(cripto)?;
+    if payload_rev != rev { return Err(cripto("index payload revision does not match envelope".into())); }
+    Ok(payload)
+}
+
+fn decodificar_snapshot_chave(
+    formato: FormatoSnapshot,
+    bytes: &[u8],
+    max: usize,
+    chave: Option<&[u8; 32]>,
+) -> Result<Value, ErroSnapshot> {
+    if bytes.is_empty() { return Err(ErroSnapshot::Erro("empty index snapshot".into())); }
+    if bytes.len() > max {
+        return Err(ErroSnapshot::Erro(format!("index snapshot is too large ({} bytes, limit {})", bytes.len(), max)));
+    }
+    let v: Value = serde_json::from_slice(bytes)
+        .map_err(|e| ErroSnapshot::Erro(format!("invalid index snapshot JSON: {}", e)))?;
     match formato {
         FormatoSnapshot::Legado { rev } => {
-            let payload_rev = validar_payload_indice(&v)?;
-            if payload_rev != rev { return Err(format!("legacy index revision {} does not match caption {}", payload_rev, rev)); }
+            let payload_rev = validar_payload_indice(&v).map_err(ErroSnapshot::Erro)?;
+            if payload_rev != rev {
+                return Err(ErroSnapshot::Erro(format!("legacy index revision {} does not match caption {}", payload_rev, rev)));
+            }
             Ok(v)
         }
         FormatoSnapshot::Novo { rev } => {
-            let obj = v.as_object().ok_or("index envelope is not a JSON object")?;
-            if obj.get("kind").and_then(|x| x.as_str()) != Some("teledisco-index") { return Err("index envelope kind is wrong".into()); }
-            if obj.get("version").and_then(|x| x.as_u64()) != Some(INDEX_ENVELOPE_VERSION as u64) { return Err("unsupported index envelope version".into()); }
-            if obj.get("app").and_then(|x| x.as_str()) != Some("xerife-teledisco") { return Err("index envelope application id is wrong".into()); }
-            if obj.get("rev").and_then(|x| x.as_i64()) != Some(rev) { return Err("index envelope revision does not match caption".into()); }
-            let payload = obj.get("payload").ok_or("index envelope has no payload")?;
-            let payload_bytes = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
-            if obj.get("payloadSize").and_then(|x| x.as_u64()) != Some(payload_bytes.len() as u64) {
-                return Err("index envelope payload size does not match".into());
+            let obj = v.as_object().ok_or_else(|| ErroSnapshot::Erro("index envelope is not a JSON object".into()))?;
+            if obj.get("kind").and_then(|x| x.as_str()) != Some("teledisco-index") {
+                return Err(ErroSnapshot::Erro("index envelope kind is wrong".into()));
             }
-            let expected_sha = obj.get("payloadSha256").and_then(|x| x.as_str()).ok_or("index envelope has no checksum")?;
-            if expected_sha.len() != 64 || !expected_sha.chars().all(|c| c.is_ascii_hexdigit()) {
-                return Err("index envelope checksum is malformed".into());
+            if obj.get("version").and_then(|x| x.as_u64()) != Some(INDEX_ENVELOPE_VERSION as u64) {
+                return Err(ErroSnapshot::Erro("unsupported index envelope version".into()));
+            }
+            if obj.get("app").and_then(|x| x.as_str()) != Some("xerife-teledisco") {
+                return Err(ErroSnapshot::Erro("index envelope application id is wrong".into()));
+            }
+            if obj.get("rev").and_then(|x| x.as_i64()) != Some(rev) {
+                return Err(ErroSnapshot::Erro("index envelope revision does not match caption".into()));
+            }
+            if let Some(enc) = obj.get("encrypted") {
+                if !enc.is_object() { return Err(ErroSnapshot::Cripto("encrypted index metadata is not an object".into())); }
+                if obj.contains_key("payload") {
+                    return Err(ErroSnapshot::Cripto("encrypted index envelope also contains a plaintext payload".into()));
+                }
+                return decodificar_criptografado(obj, rev, max, chave);
+            }
+            let payload = obj.get("payload").ok_or_else(|| ErroSnapshot::Erro("index envelope has no payload".into()))?;
+            let payload_bytes = serde_json::to_vec(payload).map_err(|e| ErroSnapshot::Erro(e.to_string()))?;
+            if obj.get("payloadSize").and_then(|x| x.as_u64()) != Some(payload_bytes.len() as u64) {
+                return Err(ErroSnapshot::Erro("index envelope payload size does not match".into()));
+            }
+            let expected_sha = obj.get("payloadSha256").and_then(|x| x.as_str())
+                .ok_or_else(|| ErroSnapshot::Erro("index envelope has no checksum".into()))?;
+            if !sha_valido(expected_sha) {
+                return Err(ErroSnapshot::Erro("index envelope checksum is malformed".into()));
             }
             if !sha256_hex(&payload_bytes).eq_ignore_ascii_case(expected_sha) {
-                return Err("index envelope checksum does not match".into());
+                return Err(ErroSnapshot::Erro("index envelope checksum does not match".into()));
             }
-            let payload_rev = validar_payload_indice(payload)?;
-            if payload_rev != rev { return Err("index payload revision does not match envelope".into()); }
+            let payload_rev = validar_payload_indice(payload).map_err(ErroSnapshot::Erro)?;
+            if payload_rev != rev {
+                return Err(ErroSnapshot::Erro("index payload revision does not match envelope".into()));
+            }
             Ok(payload.clone())
         }
     }
+}
+
+fn decodificar_snapshot_com_limite(formato: FormatoSnapshot, bytes: &[u8], max: usize) -> Result<Value, String> {
+    decodificar_snapshot_chave(formato, bytes, max, None).map_err(|e| e.to_string())
 }
 
 fn decodificar_snapshot(formato: FormatoSnapshot, bytes: &[u8]) -> Result<Value, String> {
@@ -1487,6 +1887,7 @@ async fn selecionar_snapshot_index<F, Fut>(
     conhecido: Option<i64>,
     mut candidatos: Vec<CandidatoIndice>,
     mut baixar: F,
+    chave: Option<&[u8; 32]>,
 ) -> Result<Option<IndiceRemoto>, String>
 where
     F: FnMut(i64) -> Fut,
@@ -1506,7 +1907,7 @@ where
         };
         if let Some(k) = conhecido {
             if c.msg_id <= k {
-                return Ok(Some(IndiceRemoto { msg_id: c.msg_id, payload: None, legacy: false }));
+                return Ok(Some(IndiceRemoto { msg_id: c.msg_id, payload: None, legacy: false, encrypted: false, vault: None }));
             }
         }
         if tentativas >= INDEX_MAX_CANDIDATES_DOWNLOAD {
@@ -1518,9 +1919,22 @@ where
             Ok(b) => b,
             Err(e) => return Err(format!("could not download newer index snapshot {}: {}", c.msg_id, e)),
         };
-        match decodificar_snapshot(formato, &bytes) {
-            Ok(payload) => return Ok(Some(IndiceRemoto { msg_id: c.msg_id, payload: Some(payload), legacy: formato.legado() })),
-            Err(e) => { ultimo_erro = format!("message {}: {}", c.msg_id, e); continue; }
+        match decodificar_snapshot_chave(formato, &bytes, INDEX_MAX_BYTES, chave) {
+            Ok(payload) => {
+                let encrypted = serde_json::from_slice::<Value>(&bytes).ok()
+                    .map(|v| v.get("encrypted").is_some()).unwrap_or(false);
+                return Ok(Some(IndiceRemoto {
+                    msg_id: c.msg_id, payload: Some(payload), legacy: formato.legado(), encrypted, vault: None,
+                }));
+            }
+            Err(ErroSnapshot::PrecisaChave(vault)) => return Ok(Some(IndiceRemoto {
+                msg_id: c.msg_id, payload: None, legacy: false, encrypted: true, vault: Some(vault),
+            })),
+            Err(ErroSnapshot::Cripto(e)) => {
+                // Never skip a newer encrypted snapshot and fall back to an older plaintext one.
+                return Err(format!("could not decrypt newer index snapshot {}: {}", c.msg_id, e));
+            }
+            Err(ErroSnapshot::Erro(e)) => { ultimo_erro = format!("message {}: {}", c.msg_id, e); continue; }
         }
     }
     if viu_indice {
@@ -1530,7 +1944,9 @@ where
     }
 }
 
-async fn ler_indice_por_id(tg: &TgClient, peer: PeerRef, owner_id: i64, msg_id: i64) -> Result<Value, String> {
+async fn ler_indice_por_id(
+    tg: &TgClient, peer: PeerRef, owner_id: i64, msg_id: i64, chave: Option<&[u8; 32]>,
+) -> Result<Value, String> {
     let Ok(id32) = i32::try_from(msg_id) else { return Err("Invalid index message id.".into()) };
     let msgs = tg.client.get_messages_by_id(peer, &[id32]).await.map_err(|e| e.to_string())?;
     let Some(Some(m)) = msgs.into_iter().next() else { return Err("Index snapshot message was not found after upload.".into()) };
@@ -1539,7 +1955,7 @@ async fn ler_indice_por_id(tg: &TgClient, peer: PeerRef, owner_id: i64, msg_id: 
     let formato = validar_cabecalho_index(owner_id, sender, d.name(), m.text(), d.size())?;
     if formato.legado() { return Err("Index read-back returned a legacy snapshot instead of v2.".into()); }
     let bytes = baixar_midia_limitada(&tg.client, &Media::Document(d), INDEX_MAX_BYTES).await?;
-    decodificar_snapshot(formato, &bytes)
+    decodificar_snapshot_chave(formato, &bytes, INDEX_MAX_BYTES, chave).map_err(|e| e.to_string())
 }
 
 pub async fn backup_index(
@@ -1550,16 +1966,18 @@ pub async fn backup_index(
     rev: i64,
     pacer: Arc<Pacer>,
     gate: Arc<FloodGate>,
+    chave: Option<&[u8; 32]>,
 ) -> Result<i64, String> {
     if owner_id <= 0 { return Err("Main account is not known yet.".into()); }
-    let expected = decodificar_snapshot(FormatoSnapshot::Novo { rev }, snapshot)?;
+    let expected = decodificar_snapshot_chave(FormatoSnapshot::Novo { rev }, snapshot, INDEX_MAX_BYTES, chave)
+        .map_err(|e| e.to_string())?;
     let cancel = Arc::new(AtomicBool::new(false));
     let mut env = Envio::novo(tg.client.clone(), pacer, gate, peer, INDEX_FILE_NAME.to_string(), snapshot.len(), None, cancel, Box::new(|_| {}))?;
     for chunk in snapshot.chunks(UP_PARTE) { env.escrever(chunk).await?; }
     let r = env.concluir(&format!("{} index v2 rev {}", CHANNEL_MARK, rev)).await?;
     // Read back and validate before the caller advances lastBackupMsgId or prunes old snapshots.
     // A pin failure is not allowed to turn a verified upload into a failure.
-    let lido = ler_indice_por_id(tg, peer, owner_id, r.msg_id as i64).await?;
+    let lido = ler_indice_por_id(tg, peer, owner_id, r.msg_id as i64, chave).await?;
     if lido != expected { return Err("Index read-back does not match the uploaded snapshot.".into()); }
     let _ = tg.client.pin_message(peer, r.msg_id as i32).await;
     Ok(r.msg_id as i64)
@@ -1568,7 +1986,11 @@ pub async fn backup_index(
 /// Finds the newest valid index backup in the channel. Helper posts and ordinary files with the
 /// same name are ignored. Legacy v1 backups are accepted only from the main account with the old
 /// exact caption. Network failures while downloading a header-valid newer candidate fail closed.
-pub async fn buscar_indice(tg: &TgClient, peer: PeerRef, owner_id: i64, conhecido: Option<i64>) -> Result<Option<IndiceRemoto>, String> {
+/// Encrypted snapshots require `chave`; without it the result carries the vault header so the
+/// caller can unlock and retry (F-23).
+pub async fn buscar_indice(
+    tg: &TgClient, peer: PeerRef, owner_id: i64, conhecido: Option<i64>, chave: Option<&[u8; 32]>,
+) -> Result<Option<IndiceRemoto>, String> {
     let mut candidatos: Vec<CandidatoIndice> = Vec::new();
     let mut midias: HashMap<i64, Media> = HashMap::new();
     let mut push = |m: &grammers_client::message::Message| {
@@ -1600,7 +2022,7 @@ pub async fn buscar_indice(tg: &TgClient, peer: PeerRef, owner_id: i64, conhecid
             baixar_midia_limitada(&client, &midia, INDEX_MAX_BYTES).await
         }
     };
-    selecionar_snapshot_index(owner_id, conhecido, candidatos, baixar).await
+    selecionar_snapshot_index(owner_id, conhecido, candidatos, baixar, chave).await
 }
 
 pub async fn apagar_mensagens(tg: &TgClient, peer: PeerRef, ids: &[i64]) -> Result<(), String> {
@@ -1720,7 +2142,7 @@ mod pool_link_tests {
     fn sessao_com(path: PathBuf, dc: &DcOption) -> std::sync::Arc<FileSession> {
         let sess = FileSession::load(path);
         {
-            let mut d = sess.data.lock().unwrap();
+            let mut d = sess.data.lock().unwrap_or_else(|e| e.into_inner());
             d.home_dc = dc.id;
             d.dc_options.insert(dc.id, dc.clone());
         }
@@ -1779,7 +2201,7 @@ mod pool_link_tests {
         let dc2 = dc_fake(8);
         let key2 = dc2.auth_key.unwrap();
         {
-            let mut d = sess.data.lock().unwrap();
+            let mut d = sess.data.lock().unwrap_or_else(|e| e.into_inner());
             d.home_dc = dc2.id;
             d.dc_options.insert(dc2.id, dc2.clone());
         }
@@ -1872,7 +2294,7 @@ mod index_snapshot_tests {
     #[test]
     fn envelope_round_trip_and_readback_tamper_is_rejected() {
         let payload = sample_index(9);
-        let snap = criar_snapshot_indice(&payload).unwrap();
+        let snap = criar_snapshot_indice(&payload, None).unwrap();
         let formato = validar_cabecalho_index(OWNER, Some(OWNER), Some(INDEX_FILE_NAME), &v2_caption(9), Some(snap.len())).unwrap();
         assert_eq!(formato, FormatoSnapshot::Novo { rev: 9 });
         assert_eq!(decodificar_snapshot(formato, &snap).unwrap(), payload);
@@ -1891,7 +2313,7 @@ mod index_snapshot_tests {
 
     #[test]
     fn helper_posts_and_ordinary_drive_files_are_rejected() {
-        let snap = criar_snapshot_indice(&sample_index(9)).unwrap();
+        let snap = criar_snapshot_indice(&sample_index(9), None).unwrap();
         let cap = v2_caption(9);
         let len = Some(snap.len());
         // Helper bot or extra account (sender differs from the main owner).
@@ -1929,9 +2351,9 @@ mod index_snapshot_tests {
     #[tokio::test]
     async fn newest_fake_candidates_are_skipped_for_older_valid_snapshot() {
         let older_payload = sample_index(3);
-        let older_snap = criar_snapshot_indice(&older_payload).unwrap();
+        let older_snap = criar_snapshot_indice(&older_payload, None).unwrap();
         let tampered_payload = sample_index(50);
-        let tampered_snap = criar_snapshot_indice(&tampered_payload).unwrap();
+        let tampered_snap = criar_snapshot_indice(&tampered_payload, None).unwrap();
         let mut env: Value = serde_json::from_slice(&tampered_snap).unwrap();
         env["payload"]["nodes"].as_array_mut().unwrap().pop();
         let tampered_bytes = serde_json::to_vec(&env).unwrap();
@@ -1948,7 +2370,7 @@ mod index_snapshot_tests {
             let b = bytes.get(&id).cloned();
             async move { b.ok_or_else(|| "unexpected download".to_string()) }
         };
-        let got = selecionar_snapshot_index(OWNER, None, candidatos, baixar).await.unwrap().unwrap();
+        let got = selecionar_snapshot_index(OWNER, None, candidatos, baixar, None).await.unwrap().unwrap();
         assert_eq!(got.msg_id, 100);
         assert!(!got.legacy);
         assert_eq!(got.payload.unwrap(), older_payload);
@@ -1956,18 +2378,18 @@ mod index_snapshot_tests {
 
     #[tokio::test]
     async fn no_valid_or_unreadable_newer_snapshot_fails_closed() {
-        let valid_snap = criar_snapshot_indice(&sample_index(1)).unwrap();
+        let valid_snap = criar_snapshot_indice(&sample_index(1), None).unwrap();
         let cap = v2_caption(1);
 
         // Only helper/user posts named like an index: error, not an empty index.
         let only_fake = vec![candidate(10, Some(OWNER + 1), &cap, INDEX_FILE_NAME, Some(valid_snap.len()))];
         let no_bytes: HashMap<i64, Vec<u8>> = HashMap::new();
-        let r = selecionar_snapshot_index(OWNER, None, only_fake, |_| { let b = no_bytes.get(&0).cloned(); async move { b.ok_or_else(|| "no bytes".to_string()) } }).await;
+        let r = selecionar_snapshot_index(OWNER, None, only_fake, |_| { let b = no_bytes.get(&0).cloned(); async move { b.ok_or_else(|| "no bytes".to_string()) } }, None).await;
         assert!(r.is_err());
 
         // No named index candidate at all means not found (Ok(None)).
         let unrelated = vec![candidate(11, Some(OWNER), &cap, "notes.txt", Some(1))];
-        let r = selecionar_snapshot_index(OWNER, None, unrelated, |_| async { Ok(Vec::new()) }).await;
+        let r = selecionar_snapshot_index(OWNER, None, unrelated, |_| async { Ok(Vec::new()) }, None).await;
         assert!(r.unwrap().is_none());
 
         // A header-valid newer candidate that cannot be downloaded must fail the remote check,
@@ -1976,16 +2398,179 @@ mod index_snapshot_tests {
             candidate(100, Some(OWNER), &cap, INDEX_FILE_NAME, Some(valid_snap.len())),
             candidate(202, Some(OWNER), &v2_caption(2), INDEX_FILE_NAME, Some(50)),
         ];
-        let r = selecionar_snapshot_index(OWNER, Some(100), candidates, |_| async { Err("network down".to_string()) }).await;
+        let r = selecionar_snapshot_index(OWNER, Some(100), candidates, |_| async { Err("network down".to_string()) }, None).await;
         assert!(r.is_err());
     }
 
     #[tokio::test]
     async fn known_snapshot_does_not_download_and_up_to_date_returns_no_payload() {
-        let snap = criar_snapshot_indice(&sample_index(7)).unwrap();
+        let snap = criar_snapshot_indice(&sample_index(7), None).unwrap();
         let candidates = vec![candidate(150, Some(OWNER), &v2_caption(7), INDEX_FILE_NAME, Some(snap.len()))];
-        let got = selecionar_snapshot_index(OWNER, Some(200), candidates, |_| async { Err("must not download".to_string()) }).await.unwrap().unwrap();
+        let got = selecionar_snapshot_index(OWNER, Some(200), candidates, |_| async { Err("must not download".to_string()) }, None).await.unwrap().unwrap();
         assert_eq!(got.msg_id, 150);
         assert!(got.payload.is_none());
+        assert!(!got.encrypted);
+    }
+
+    fn cofre_fake() -> Value {
+        json!({
+            "v": 2, "id": "abcdef0123456789", "sal": "c2FsdHNhbHRzYWx0",
+            "iv": "aXZpdml2aXZpdg==", "chave": "Y2hhdmVjaGF2ZQ==", "tag": "dGFndGFndGFndGFn", "at": 12345
+        })
+    }
+
+    fn index_cifrado(rev: i64) -> Value {
+        let mut p = sample_index(rev);
+        p["meta"] = json!({ "cifra": cofre_fake() });
+        p["nodes"].as_array_mut().unwrap().push(json!({
+            "path": "/docs/segredo-bancario.txt", "type": "file", "size": 5,
+            "parts": [{"msgId": 11, "size": 5}], "mtime": 1, "ctime": 1
+        }));
+        p
+    }
+
+    #[test]
+    fn encrypted_snapshot_hides_payload_and_round_trips_with_key() {
+        let key = [7u8; 32];
+        let payload = index_cifrado(12);
+        let snap = criar_snapshot_indice(&payload, Some(&key)).unwrap();
+        let raw: Value = serde_json::from_slice(&snap).unwrap();
+        assert!(raw.get("encrypted").is_some());
+        assert!(raw.get("payload").is_none());
+        assert_eq!(raw["vault"]["id"], cofre_fake()["id"]);
+        let text = String::from_utf8_lossy(&snap);
+        assert!(!text.contains("segredo-bancario"));
+        assert!(!text.contains("/docs/a.txt"));
+        assert!(!text.contains("msgId"));
+        assert!(!text.contains("\"nodes\""));
+
+        let formato = validar_cabecalho_index(OWNER, Some(OWNER), Some(INDEX_FILE_NAME), &v2_caption(12), Some(snap.len())).unwrap();
+        assert_eq!(decodificar_snapshot_chave(formato, &snap, INDEX_MAX_BYTES, Some(&key)).unwrap(), payload);
+
+        // Without the key the decoder reports the vault header for the unlock prompt.
+        match decodificar_snapshot_chave(formato, &snap, INDEX_MAX_BYTES, None).unwrap_err() {
+            ErroSnapshot::PrecisaChave(v) => assert_eq!(v["id"], cofre_fake()["id"]),
+            other => panic!("expected PrecisaChave, got {:?}", other),
+        }
+        // Wrong key fails closed.
+        let wrong = [8u8; 32];
+        assert!(matches!(decodificar_snapshot_chave(formato, &snap, INDEX_MAX_BYTES, Some(&wrong)), Err(ErroSnapshot::Cripto(_))));
+        // Plaintext envelope check helper used by old callers refuses encrypted snapshots.
+        assert!(decodificar_snapshot(formato, &snap).is_err());
+    }
+
+    #[test]
+    fn encrypted_snapshot_tamper_and_missing_vault_fail_closed() {
+        let key = [9u8; 32];
+        let payload = index_cifrado(5);
+        let snap = criar_snapshot_indice(&payload, Some(&key)).unwrap();
+        let _ = validar_cabecalho_index(OWNER, Some(OWNER), Some(INDEX_FILE_NAME), &v2_caption(5), Some(snap.len())).unwrap();
+
+        // Tamper ciphertext bytes: checksum/auth failure is a hard cryptographic error.
+        let mut env: Value = serde_json::from_slice(&snap).unwrap();
+        let mut ct = b64_decode(env["ciphertext"].as_str().unwrap()).unwrap();
+        ct[0] ^= 0x01;
+        env["ciphertext"] = json!(b64_encode(&ct));
+        let tampered = serde_json::to_vec(&env).unwrap();
+        let fmt2 = validar_cabecalho_index(OWNER, Some(OWNER), Some(INDEX_FILE_NAME), &v2_caption(5), Some(tampered.len())).unwrap();
+        assert!(matches!(decodificar_snapshot_chave(fmt2, &tampered, INDEX_MAX_BYTES, Some(&key)), Err(ErroSnapshot::Cripto(_))));
+
+        // Recompute ciphertext checksum but keep wrong ciphertextSize -> rejected before decrypt.
+        let mut env2: Value = serde_json::from_slice(&snap).unwrap();
+        env2["encrypted"]["ciphertextSize"] = json!(3);
+        let bad = serde_json::to_vec(&env2).unwrap();
+        let fmt3 = validar_cabecalho_index(OWNER, Some(OWNER), Some(INDEX_FILE_NAME), &v2_caption(5), Some(bad.len())).unwrap();
+        assert!(matches!(decodificar_snapshot_chave(fmt3, &bad, INDEX_MAX_BYTES, Some(&key)), Err(ErroSnapshot::Cripto(_))));
+
+        // Encryption requested without a vault header must not fall back to plaintext.
+        let mut sem_cofre = sample_index(5);
+        sem_cofre["meta"] = json!({});
+        let err = criar_snapshot_indice(&sem_cofre, Some(&key)).unwrap_err();
+        assert!(err.to_lowercase().contains("vault"));
+    }
+
+    #[tokio::test]
+    async fn newer_encrypted_snapshot_requires_key_and_wrong_key_fails_closed() {
+        let key = [3u8; 32];
+        let payload = index_cifrado(9);
+        let snap = criar_snapshot_indice(&payload, Some(&key)).unwrap();
+        let cap = v2_caption(9);
+        let bytes: HashMap<i64, Vec<u8>> = HashMap::from([(500, snap.clone())]);
+        let baixar = |id: i64| {
+            let b = bytes.get(&id).cloned();
+            async move { b.ok_or_else(|| "unexpected download".to_string()) }
+        };
+        let candidatos = vec![candidate(500, Some(OWNER), &cap, INDEX_FILE_NAME, Some(snap.len()))];
+
+        // Fresh PC without the key: gets vault header, not an error and not an older fallback.
+        let got = selecionar_snapshot_index(OWNER, None, candidatos.clone(), baixar, None).await.unwrap().unwrap();
+        assert_eq!(got.msg_id, 500);
+        assert!(got.encrypted);
+        assert!(got.payload.is_none());
+        assert_eq!(got.vault.unwrap()["id"], cofre_fake()["id"]);
+
+        // Wrong key is a hard error (never skipped in favour of an older plaintext snapshot).
+        let wrong = [4u8; 32];
+        let r = selecionar_snapshot_index(OWNER, None, candidatos.clone(), baixar, Some(&wrong)).await;
+        assert!(r.is_err());
+
+        let got = selecionar_snapshot_index(OWNER, None, candidatos, baixar, Some(&key)).await.unwrap().unwrap();
+        assert!(got.encrypted);
+        assert_eq!(got.payload.unwrap(), payload);
+    }
+
+    #[test]
+    fn channel_decision_never_creates_when_saved_channel_is_missing() {
+        assert_eq!(decidir_canal(true, false), DecisaoCanal::ErroSalvoAusente);
+        assert_eq!(decidir_canal(true, true), DecisaoCanal::Reutilizar);
+        assert_eq!(decidir_canal(false, true), DecisaoCanal::Reutilizar);
+        assert_eq!(decidir_canal(false, false), DecisaoCanal::CriarNovo);
+    }
+
+    #[test]
+    fn invite_parameters_are_short_lived_and_single_use() {
+        let (exp, limit) = crate::telegram::parametros_convite(1_700_000_000);
+        assert_eq!(exp, 1_700_000_600);
+        assert_eq!(limit, Some(1));
+        let (exp, limit) = crate::telegram::parametros_convite(i64::MAX);
+        assert_eq!(exp, i32::MAX);
+        assert_eq!(limit, Some(1));
+    }
+
+    #[test]
+    fn botfather_summaries_redact_tokens_and_phone_numbers() {
+        let fake_id = ["1234", "567890"].concat();
+        let fake_secret = ["AA", "TestOnlyNotARealTelegramSecret1234567890"].concat();
+        let fake_token = format!("{}:{}", fake_id, fake_secret);
+        let msg = format!("Done! Token: {} Phone: +33 6 12 34 56 78 then keep this.", fake_token);
+        let out = crate::telegram::resumo_botfather(&msg);
+        assert!(!out.contains(&fake_token));
+        assert!(!out.contains("123456789"));
+        assert!(!out.contains("+33"));
+        assert!(out.contains("[REDACTED_TOKEN]"));
+        assert!(out.contains("[REDACTED_PHONE]"));
+        assert!(out.contains("Done!"));
+        assert!(out.contains("keep this."));
+        assert_eq!(crate::telegram::resumo_botfather("  \n "), "BotFather did not answer.");
+        let red = crate::telegram::redigir_sensivel("call 0612345678 and +1 (555) 123-4567 ok");
+        assert!(!red.contains("0612345678"));
+        assert!(!red.contains("555"));
+        assert!(red.contains("ok"));
+    }
+
+    #[tokio::test]
+    async fn upload_permanent_refusal_is_not_retried() {
+        let gate = FloodGate::new(Box::new(|_| {}));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = calls.clone();
+        let r: Result<(), String> = gate.run("upload.SaveFilePart", None, move || {
+            let c = c.clone();
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                Err("Telegram refused an upload part.".to_string())
+            }
+        }).await;
+        assert!(r.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
