@@ -213,6 +213,93 @@ async fn ler_corpo_para_arquivo(req: &mut Req, tf: &std::path::Path) -> Result<i
     Ok(n as i64)
 }
 
+const SPOOL_MAGIC: &[u8; 8] = b"T2DSPL01";
+
+/// Chunked upload with encryption on: the temporary body is encrypted with authenticated AES-GCM
+/// while it arrives, so no plaintext temp file is written (F-24). Returns the plaintext length.
+async fn ler_corpo_para_arquivo_cifrado(req: &mut Req, tf: &std::path::Path, chave: &[u8; 32]) -> Result<i64, (u16, String)> {
+    use std::io::Write;
+    let mut cif = crate::crypto::Cifrador::novo(chave).map_err(|e| (500, e))?;
+    let cx = cif.iv();
+    let mut f = std::fs::File::create(tf).map_err(|e| (507, e.to_string()))?;
+    let cab = format!("{}{:04}", std::str::from_utf8(SPOOL_MAGIC).unwrap_or("T2DSPL01"), cx.len());
+    if let Err(e) = f.write_all(cab.as_bytes()).and_then(|_| f.write_all(cx.as_bytes())) {
+        drop(f); let _ = std::fs::remove_file(tf); return Err((507, e.to_string()));
+    }
+    let mut n = 0u64;
+    loop {
+        let chunk = match req.body_chunk().await {
+            Ok(Some(c)) => c,
+            Ok(None) => break,
+            Err(e) => { drop(f); let _ = std::fs::remove_file(tf); return Err((400, e)); }
+        };
+        n = n.saturating_add(chunk.len() as u64);
+        if n > MAX_UPLOAD_BYTES { drop(f); let _ = std::fs::remove_file(tf); return Err((413, "File is too large".into())); }
+        let ct = cif.cifrar(&chunk);
+        if !ct.is_empty() {
+            if let Err(e) = f.write_all(&ct) { drop(f); let _ = std::fs::remove_file(tf); return Err((507, e.to_string())); }
+        }
+    }
+    let cauda = cif.finalizar();
+    if !cauda.is_empty() {
+        if let Err(e) = f.write_all(&cauda) { drop(f); let _ = std::fs::remove_file(tf); return Err((507, e.to_string())); }
+    }
+    if let Err(e) = f.flush().and_then(|_| f.sync_all()) {
+        drop(f); let _ = std::fs::remove_file(tf); return Err((507, e.to_string()));
+    }
+    Ok(n as i64)
+}
+
+/// Sequential reader that decrypts the authenticated temporary spool back into plaintext pieces.
+struct LeitorSpoolCifrado {
+    f: std::fs::File,
+    chave: [u8; 32],
+    cx: String,
+    idx: u32,
+    total: u64,
+    produzido: u64,
+    pend: Vec<u8>,
+    pos: usize,
+}
+
+impl LeitorSpoolCifrado {
+    fn abrir(tf: &std::path::Path, chave: &[u8; 32], total: u64) -> Result<LeitorSpoolCifrado, String> {
+        use std::io::Read;
+        let mut f = std::fs::File::open(tf).map_err(|e| e.to_string())?;
+        let mut magic = [0u8; 8];
+        f.read_exact(&mut magic).map_err(|e| e.to_string())?;
+        if &magic != SPOOL_MAGIC { return Err("Bad encrypted temporary file".into()); }
+        let mut lenb = [0u8; 4];
+        f.read_exact(&mut lenb).map_err(|e| e.to_string())?;
+        let n = u32::from_str_radix(std::str::from_utf8(&lenb).map_err(|_| "Bad encrypted temporary file".to_string())?, 10).map_err(|_| "Bad encrypted temporary file".to_string())? as usize;
+        if n == 0 || n > 1024 { return Err("Bad encrypted temporary file".into()); }
+        let mut cxb = vec![0u8; n];
+        f.read_exact(&mut cxb).map_err(|e| e.to_string())?;
+        let cx = String::from_utf8(cxb).map_err(|_| "Bad encrypted temporary file".to_string())?;
+        if !crate::crypto::e_v2(&cx) { return Err("Bad encrypted temporary file".into()); }
+        Ok(LeitorSpoolCifrado { f, chave: *chave, cx, idx: 0, total, produzido: 0, pend: Vec::new(), pos: 0 })
+    }
+
+    fn proximo(&mut self, max: usize) -> Result<Option<Vec<u8>>, String> {
+        use std::io::Read;
+        if self.pos >= self.pend.len() {
+            if self.produzido >= self.total { return Ok(None); }
+            let restante = self.total - self.produzido;
+            let plain_len = restante.min(crate::crypto::GCM_CHUNK as u64) as usize;
+            let mut ct = vec![0u8; plain_len + crate::crypto::GCM_TAG];
+            self.f.read_exact(&mut ct).map_err(|e| format!("Could not read the temporary copy: {}", e))?;
+            self.pend = crate::crypto::decifrar_gcm(&self.chave, &self.cx, self.idx, plain_len, &ct)?;
+            self.idx += 1;
+            self.produzido += plain_len as u64;
+            self.pos = 0;
+        }
+        let take = (self.pend.len() - self.pos).min(max);
+        let out = self.pend[self.pos..self.pos + take].to_vec();
+        self.pos += take;
+        Ok(Some(out))
+    }
+}
+
 /// A read failure is read-only: log it and keep the index/parts for a later retry or repair.
 fn tratar_falha_leitura(ctx: &Arc<Engine>, path: &str, err: &ErroLeitura) {
     let detalhe = if err.faltando() {
@@ -247,7 +334,7 @@ pub struct Activity {
 
 impl Activity {
     pub fn to_json(&self) -> serde_json::Value {
-        json!({ "id": self.id, "type": self.kind, "name": self.name, "done": *self.done.lock().unwrap(), "total": self.total, "started": self.started, "cancelavel": self.cancel.is_some() })
+        json!({ "id": self.id, "type": self.kind, "name": self.name, "done": *self.done.lock().unwrap_or_else(|e| e.into_inner()), "total": self.total, "started": self.started, "cancelavel": self.cancel.is_some() })
     }
 }
 
@@ -482,14 +569,28 @@ impl WebDav {
                 }
             }
         });
-        *self.accept.lock().unwrap() = Some(handle);
+        *self.accept.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
         Ok(port)
     }
 
     pub fn close(&self) {
-        if let Some(h) = self.accept.lock().unwrap().take() { h.abort(); }
-        for a in self.active.lock().unwrap().values() {
+        if let Some(h) = self.accept.lock().unwrap_or_else(|e| e.into_inner()).take() { h.abort(); }
+        self.cancelar_todas();
+    }
+
+    pub fn cancelar_todas(&self) {
+        for a in self.active.lock().unwrap_or_else(|e| e.into_inner()).values() {
             if let Some(c) = &a.cancel { c.store(true, Ordering::SeqCst); }
+        }
+    }
+
+    /// Cancels active transfers and waits (bounded) until they leave the active table (F-38).
+    pub async fn drenar(&self, prazo: Duration) {
+        if let Some(h) = self.accept.lock().unwrap_or_else(|e| e.into_inner()).take() { h.abort(); }
+        self.cancelar_todas();
+        let inicio = tokio::time::Instant::now();
+        while !self.active.lock().unwrap_or_else(|e| e.into_inner()).is_empty() && inicio.elapsed() < prazo {
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }
 
@@ -499,11 +600,11 @@ impl WebDav {
             id, kind: kind.into(), name: name.into(), done: Mutex::new(0), total, started: now_ms(),
             path: Mutex::new(None), cancel: if cancel { Some(Arc::new(AtomicBool::new(false))) } else { None },
         });
-        self.active.lock().unwrap().insert(act.id.clone(), act.clone());
+        self.active.lock().unwrap_or_else(|e| e.into_inner()).insert(act.id.clone(), act.clone());
         self.ctx.emit();
         act
     }
-    fn untrack(&self, id: &str) { self.active.lock().unwrap().remove(id); self.ctx.emit(); }
+    fn untrack(&self, id: &str) { self.active.lock().unwrap_or_else(|e| e.into_inner()).remove(id); self.ctx.emit(); }
 
     async fn serve(self: Arc<Self>, stream: TcpStream) -> Result<(), String> {
         let mut stream = stream;
@@ -608,7 +709,7 @@ impl WebDav {
         if is_dir {
             props.push_str("<D:resourcetype><D:collection/></D:resourcetype>");
             if node.path == "/" {
-                let used = self.ctx.index.lock().unwrap().stats().bytes;
+                let used = self.ctx.index.lock().unwrap_or_else(|e| e.into_inner()).stats().bytes;
                 props.push_str(&format!("<D:quota-used-bytes>{}</D:quota-used-bytes><D:quota-available-bytes>{}</D:quota-available-bytes>", used, FAKE_TOTAL - used));
             }
         } else {
@@ -623,13 +724,13 @@ impl WebDav {
 
     async fn propfind(&self, req: &mut Req, extra: &[(&str, String)]) -> Result<(), (u16, String)> {
         req.read_body_all().await.map_err(|e| (400, e))?;
-        let node = self.ctx.index.lock().unwrap().get(&req.path);
+        let node = self.ctx.index.lock().unwrap_or_else(|e| e.into_inner()).get(&req.path);
         let Some(node) = node else { return Err((404, "Not found".into())) };
         let depth = if req.header("depth") == Some("0") { 0 } else { 1 };
         let mut xml = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">");
         xml.push_str(&self.prop_xml(&node));
         if depth > 0 && node.is_dir() {
-            let kids = self.ctx.index.lock().unwrap().list(&req.path);
+            let kids = self.ctx.index.lock().unwrap_or_else(|e| e.into_inner()).list(&req.path);
             for c in &kids { xml.push_str(&self.prop_xml(c)); }
             let files: Vec<Node> = kids.into_iter().filter(|c| !c.is_dir()).collect();
             self.ctx.ao_listar(&files);
@@ -643,7 +744,7 @@ impl WebDav {
 
     async fn proppatch(&self, req: &mut Req, extra: &[(&str, String)]) -> Result<(), (u16, String)> {
         let body = req.read_body_all().await.map_err(|e| (400, e))?;
-        let Some(node) = self.ctx.index.lock().unwrap().get(&req.path) else { return Err((404, "Not found".into())) };
+        let Some(node) = self.ctx.index.lock().unwrap_or_else(|e| e.into_inner()).get(&req.path) else { return Err((404, "Not found".into())) };
         let names = propriedades_proppatch(&body);
         let props: String = names.iter().map(|n| format!("<Z:{} xmlns:Z=\"urn:schemas-microsoft-com:\"/>", esc_xml(n))).collect();
         let xml = format!("<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>{}</D:href><D:propstat><D:prop>{}</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>", esc_xml(&href_of(&node.path, node.is_dir())), props);
@@ -654,10 +755,10 @@ impl WebDav {
     }
 
     async fn get(&self, req: &mut Req, head_only: bool) -> Result<(), (u16, String)> {
-        let node = self.ctx.index.lock().unwrap().get(&req.path);
+        let node = self.ctx.index.lock().unwrap_or_else(|e| e.into_inner()).get(&req.path);
         let Some(node) = node else { return Err((404, "Not found".into())) };
         if node.is_dir() {
-            let kids = self.ctx.index.lock().unwrap().list(&req.path);
+            let kids = self.ctx.index.lock().unwrap_or_else(|e| e.into_inner()).list(&req.path);
             let items: String = kids.iter().map(|c| format!("<li><a href=\"{}\">{}{}</a></li>", esc_xml(&href_of(&c.path, c.is_dir())), esc_xml(&base_of(&c.path)), if c.is_dir() { "/" } else { "" })).collect();
             let html = format!("<!doctype html><meta charset=\"utf-8\"><h3>{}</h3><ul>{}</ul>", esc_xml(&node.path), items);
             let h = [("Content-Type", "text/html; charset=utf-8".to_string())];
@@ -717,7 +818,7 @@ impl WebDav {
                             let hi = ((e - o + 1) as usize).min(buf.len());
                             if lo < hi {
                                 if req.stream.write_all(&buf[lo..hi]).await.is_err() { aborted.store(true, Ordering::SeqCst); break 'outer; }
-                                *act.done.lock().unwrap() += (hi - lo) as i64;
+                                *act.done.lock().unwrap_or_else(|e| e.into_inner()) += (hi - lo) as i64;
                                 let t = now_ms();
                                 if t - last_emit > 1000 { last_emit = t; self.ctx.emit(); }
                             }
@@ -743,9 +844,10 @@ impl WebDav {
     async fn put(self: &Arc<Self>, req: &mut Req) -> Result<(), (u16, String)> {
         let p = req.path.clone();
         if p == "/" { return Err((405, "Cannot write the root".into())); }
+        let epoch = self.ctx.dav_epoch.load(Ordering::SeqCst);
         // A retry of an upload the user just cancelled is refused once with 403, so rclone stops.
         {
-            let mut c = self.cancelados.lock().unwrap();
+            let mut c = self.cancelados.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(exp) = c.remove(&p) {
                 if exp > now_ms() { return Err((403, "Upload cancelled".into())); }
             }
@@ -753,7 +855,7 @@ impl WebDav {
         // Fail closed before creating folders, reading the body or sending anything to Telegram.
         let key = chave_para_envio(self.ctx.config_cifrar(), self.ctx.chave_cifra())?;
         let checagem: Result<(), (u16, String)> = {
-            let mut ix = self.ctx.index.lock().unwrap();
+            let mut ix = self.ctx.index.lock().unwrap_or_else(|e| e.into_inner());
             let parent = parent_of(&p);
             if ix.get(&parent).map(|n| !n.is_dir()).unwrap_or(true) {
                 let _ = ix.mkdirp(&parent, false);
@@ -765,20 +867,27 @@ impl WebDav {
         };
         if let Err(e) = checagem { req.drain_body().await; return Err(e); }
         let name = base_of(&p);
-        let existed = self.ctx.index.lock().unwrap().get(&p).is_some();
+        let existed = self.ctx.index.lock().unwrap_or_else(|e| e.into_inner()).get(&p).is_some();
         let total = req.content_length.map(|n| n as i64);
         // Unknown size (chunked): buffer the body in a temp file first so Telegram gets exact part counts.
         let mut tmp_file: Option<std::path::PathBuf> = None;
+        let mut tmp_cifrado = false;
+        let mut tmp_plain_len: Option<i64> = None;
         if total.is_none() {
             let tf = self.ctx.pasta_cache().join("temp").join(format!("put-{}.bin", rand_hex(6)));
             if let Some(d) = tf.parent() { std::fs::create_dir_all(d).map_err(|e| (507, e.to_string()))?; }
-            ler_corpo_para_arquivo(req, &tf).await?;
+            if let Some(k) = key {
+                tmp_plain_len = Some(ler_corpo_para_arquivo_cifrado(req, &tf, &k).await?);
+                tmp_cifrado = true;
+            } else {
+                ler_corpo_para_arquivo(req, &tf).await?;
+            }
             tmp_file = Some(tf);
         }
-        let total_size = total.unwrap_or_else(|| tmp_file.as_ref().and_then(|f| std::fs::metadata(f).ok()).map(|m| m.len() as i64).unwrap_or(0));
+        let total_size = total.unwrap_or_else(|| tmp_plain_len.or_else(|| tmp_file.as_ref().and_then(|f| std::fs::metadata(f).ok()).map(|m| m.len() as i64)).unwrap_or(0));
 
         let act = self.track("enviando", &name, total_size, true);
-        *act.path.lock().unwrap() = Some(p.clone());
+        *act.path.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.clone());
         let cancel = act.cancel.clone().unwrap();
         let ref_chat = self.ctx.canal_para(&p).await;
         let n_partes = ((total_size as usize + PART_SIZE - 1) / PART_SIZE).max(1);
@@ -788,8 +897,9 @@ impl WebDav {
         let mut no_envio: usize = 0;
         let mut enviado_total: i64 = 0;
         let mut idx = 0usize;
-        let pool_workers: Vec<Arc<PoolWorker>> = if ref_chat.is_none() { self.ctx.pool_ativas() } else { Vec::new() };
-        let mut pool_paralelo = pool_workers.len() >= 2 && total_size > POOL_MIN_TOTAL;
+        let pool_workers: Vec<Arc<PoolWorker>> = if ref_chat.is_none() && key.is_none() { self.ctx.pool_ativas() } else { Vec::new() };
+        // Parallel pool uploads need a plaintext temporary copy: never used for encrypted files (F-24).
+        let mut pool_paralelo = key.is_none() && pool_workers.len() >= 2 && total_size > POOL_MIN_TOTAL;
         if pool_paralelo && tmp_file.is_none() {
             // The pool needs a temporary copy of the file in the cache folder: skip the parallel
             // path when that folder does not have room for it (the normal streaming path is used).
@@ -853,13 +963,23 @@ impl WebDav {
                     }
                 }
             }
-            // Reads from either the socket or the temp file, in pieces.
+            // Reads from the socket or from the (plain or authenticated-encrypted) temp file.
             let mut tmp_reader: Option<std::fs::File> = None;
-            if let Some(tf) = &tmp_file { tmp_reader = Some(std::fs::File::open(tf).map_err(|e| e.to_string())?); }
+            let mut spool_cif: Option<LeitorSpoolCifrado> = None;
+            if let Some(tf) = &tmp_file {
+                if tmp_cifrado {
+                    let k = key.ok_or_else(|| "Encryption key missing for temporary copy".to_string())?;
+                    spool_cif = Some(LeitorSpoolCifrado::abrir(tf, &k, total_size.max(0) as u64)?);
+                } else {
+                    tmp_reader = Some(std::fs::File::open(tf).map_err(|e| e.to_string())?);
+                }
+            }
             let mut tmp_buf = vec![0u8; 512 * 1024];
             loop {
                 if cancel.load(Ordering::SeqCst) { return Err("Upload cancelled".into()); }
-                let chunk: Option<Vec<u8>> = if let Some(f) = tmp_reader.as_mut() {
+                let chunk: Option<Vec<u8>> = if let Some(l) = spool_cif.as_mut() {
+                    l.proximo(512 * 1024)?
+                } else if let Some(f) = tmp_reader.as_mut() {
                     use std::io::Read;
                     let n = f.read(&mut tmp_buf).map_err(|e| e.to_string())?;
                     if n == 0 { None } else { Some(tmp_buf[..n].to_vec()) }
@@ -878,10 +998,10 @@ impl WebDav {
                             else if multi { format!("{}.parte{:03}", name, i + 1) } else { name.clone() };
                         let env = if forcar_main {
                             let act2 = act.clone();
-                            self.ctx.tg_novo_envio_main(nome_tg, tam, ref_chat.clone(), key, cancel.clone(), Box::new(move |n| { *act2.done.lock().unwrap() = enviado_antes + n; }))
+                            self.ctx.tg_novo_envio_main(nome_tg, tam, ref_chat.clone(), key, cancel.clone(), Box::new(move |n| { *act2.done.lock().unwrap_or_else(|e| e.into_inner()) = enviado_antes + n; }))
                         } else {
                             let act2 = act.clone();
-                            self.ctx.tg_novo_envio(nome_tg, tam, ref_chat.clone(), key, cancel.clone(), Box::new(move |n| { *act2.done.lock().unwrap() = enviado_antes + n; }))
+                            self.ctx.tg_novo_envio(nome_tg, tam, ref_chat.clone(), key, cancel.clone(), Box::new(move |n| { *act2.done.lock().unwrap_or_else(|e| e.into_inner()) = enviado_antes + n; }))
                         }.map_err(|e| e)?;
                         envio = Some(env);
                         no_envio = 0;
@@ -924,15 +1044,45 @@ impl WebDav {
         match resultado {
             Ok(size) => {
                 self.untrack(&act.id);
-                let old = {
-                    let mut ix = self.ctx.index.lock().unwrap();
-                    match ix.put_file(&p, size, parts, now_ms()) { Ok(old) => old, Err(e) => return Err((500, e)) }
+                if self.ctx.dav_epoch.load(Ordering::SeqCst) != epoch {
+                    // The session ended (logout/shutdown) while this upload was running: never
+                    // write the index after logout. The new parts become orphans.
+                    self.ctx.apagar_orfas(parts);
+                    return Err((499, "Session ended".into()));
+                }
+                // Atomic index save before reporting success (F-12). On failure the old entry is
+                // restored, the new orphan parts are queued for cleanup, and the old file parts
+                // are NOT touched.
+                let (old, save_falhou) = {
+                    let mut ix = self.ctx.index.lock().unwrap_or_else(|e| e.into_inner());
+                    let antes = ix.to_json();
+                    let old = match ix.put_file(&p, size, parts.clone(), now_ms()) {
+                        Ok(old) => old,
+                        Err(e) => {
+                            drop(ix);
+                            let lixo = parts.clone();
+                            if !lixo.is_empty() { self.ctx.apagar_orfas(lixo); }
+                            return Err((500, e));
+                        }
+                    };
+                    match ix.save_now() {
+                        Ok(()) => (old, None),
+                        Err(e) => {
+                            let _ = ix.from_json(&antes);
+                            (old, Some(e))
+                        }
+                    }
                 };
+                if let Some(e) = save_falhou {
+                    self.ctx.apagar_orfas(parts);
+                    self.ctx.log(&format!("Upload for {} was not saved to the local index: {}", p, e));
+                    return Err((500, format!("Could not save the local index: {}", e)));
+                }
                 let seg = ((now_ms() - act.started) as f64 / 1000.0).max(0.1);
                 self.ctx.log(&format!("Sent to Telegram: {} ({:.1} MB in {} s{}{})", p, size as f64 / 1048576.0, seg.round(), if key.is_some() { ", encrypted" } else { "" }, if usado_pool { ", account pool" } else { "" }));
                 if !old.is_empty() {
-                    let ctx = self.ctx.clone();
-                    tokio::spawn(async move { tokio::time::sleep(std::time::Duration::from_secs(120)).await; ctx.apagar_orfas(old); });
+                    // Durable queue with grace period + verified backup + index recheck (F-11).
+                    self.ctx.apagar_orfas(old);
                 }
                 let code = if existed { 204 } else { 201 };
                 respond(&mut req.stream, code, &[], b"", false).await;
@@ -942,18 +1092,14 @@ impl WebDav {
                 self.untrack(&act.id);
                 if let Some(tf) = &tmp_file { let _ = std::fs::remove_file(tf); }
                 if !parts.is_empty() {
-                    let ids: Vec<i64> = parts.iter().map(|x| x.msg_id).collect();
-                    let chat = ref_chat.as_ref().map(|(_, c)| c.clone());
-                    let tg = { self.ctx.tg.lock().await.clone() };
-                    if let Some(tg) = tg {
-                        let peer = chat.as_ref().and_then(crate::telegram::peer_ref_de_chat).or_else(|| self.ctx.default_peer());
-                        if let Some(peer) = peer { let _ = crate::telegram::apagar_mensagens(&tg, peer, &ids).await; }
-                    }
+                    // Uploaded parts that never entered the index go through the durable cleanup queue
+                    // so offline/failed deletes are retried after reconnect (F-11).
+                    self.ctx.apagar_orfas(parts);
                 }
                 let (code, msg) = separar_erro_http(&e);
                 let cancelado_user = cancel.load(Ordering::SeqCst);
                 if cancelado_user {
-                    let mut c = self.cancelados.lock().unwrap();
+                    let mut c = self.cancelados.lock().unwrap_or_else(|e| e.into_inner());
                     let now = now_ms();
                     c.retain(|_, v| *v > now);
                     c.insert(p.clone(), now + 20000);
@@ -1088,7 +1234,7 @@ impl WebDav {
         let mut out: Vec<Part> = Vec::with_capacity(n);
         let mut faltou = false;
         {
-            let sl = slots.lock().unwrap();
+            let sl = slots.lock().unwrap_or_else(|e| e.into_inner());
             for i in 0..n {
                 match &sl[i] { Some(part) => out.push(part.clone()), None => { faltou = true; break; } }
             }
@@ -1102,7 +1248,7 @@ impl WebDav {
     }
 
     async fn limpar_partes_pool(&self, slots: &Arc<Mutex<Vec<Option<Part>>>>) {
-        let ids: Vec<i64> = { let sl = slots.lock().unwrap(); sl.iter().filter_map(|p| p.as_ref().map(|x| x.msg_id)).collect() };
+        let ids: Vec<i64> = { let sl = slots.lock().unwrap_or_else(|e| e.into_inner()); sl.iter().filter_map(|p| p.as_ref().map(|x| x.msg_id)).collect() };
         if ids.is_empty() { return; }
         let tg = self.ctx.tg_handle_block();
         let peer = self.ctx.default_peer();
@@ -1114,7 +1260,7 @@ impl WebDav {
     async fn delete(&self, req: &mut Req) -> Result<(), (u16, String)> {
         let manter = self.ctx.antes_de_apagar(&req.path);
         let removed = {
-            let mut ix = self.ctx.index.lock().unwrap();
+            let mut ix = self.ctx.index.lock().unwrap_or_else(|e| e.into_inner());
             ix.remove(&req.path).map_err(|e| map_index_err(&e))?
         };
         if !manter && !removed.is_empty() { self.ctx.apagar_orfas(removed); }
@@ -1125,7 +1271,7 @@ impl WebDav {
     async fn mkcol(&self, req: &mut Req) -> Result<(), (u16, String)> {
         req.read_body_all().await.map_err(|e| (400, e))?;
         {
-            let mut ix = self.ctx.index.lock().unwrap();
+            let mut ix = self.ctx.index.lock().unwrap_or_else(|e| e.into_inner());
             if ix.get(&req.path).is_some() { return Err((405, "Already exists".into())); }
             if ix.get(&parent_of(&req.path)).is_none() { return Err((409, "Parent folder does not exist".into())); }
             ix.mkdir(&req.path).map_err(|e| map_index_err(&e))?;
@@ -1144,9 +1290,9 @@ impl WebDav {
         let dest_path = dest_path.split('?').next().unwrap_or("/");
         let dest = caminho_webdav(dest_path).map_err(|e| (400, e))?;
         let overwrite = req.header("overwrite").map(|v| !v.eq_ignore_ascii_case("f")).unwrap_or(true);
-        let existed = self.ctx.index.lock().unwrap().get(&dest).is_some();
+        let existed = self.ctx.index.lock().unwrap_or_else(|e| e.into_inner()).get(&dest).is_some();
         let (removed, is_copy) = {
-            let mut ix = self.ctx.index.lock().unwrap();
+            let mut ix = self.ctx.index.lock().unwrap_or_else(|e| e.into_inner());
             let r = if req.method == "MOVE" { ix.move_node(&req.path, &dest, overwrite) } else { ix.copy_node(&req.path, &dest, overwrite) };
             (r.map_err(|e| map_index_err(&e))?, req.method == "COPY")
         };
@@ -1159,7 +1305,7 @@ impl WebDav {
     async fn lock(&self, req: &mut Req) -> Result<(), (u16, String)> {
         req.read_body_all().await.map_err(|e| (400, e))?;
         let token = {
-            let ix = self.ctx.index.lock().unwrap();
+            let ix = self.ctx.index.lock().unwrap_or_else(|e| e.into_inner());
             preparar_lock(&ix, &self.locks, &req.path, now_ms())?
         };
         let token_xml = esc_xml(&token);
@@ -1198,14 +1344,14 @@ fn map_index_err(e: &str) -> (u16, String) {
 pub fn activity_list(dav: &Option<Arc<WebDav>>, mini_atual: Option<&str>) -> Vec<serde_json::Value> {
     let Some(d) = dav else { return Vec::new() };
     let mini = mini_atual.and_then(|m| m.rsplit('/').next()).map(|s| s.to_string());
-    d.active.lock().unwrap().values()
-        .filter(|a| a.kind != "baixando" || (Some(a.name.as_str()) != mini.as_deref() && *a.done.lock().unwrap() >= 8 * 1024 * 1024))
+    d.active.lock().unwrap_or_else(|e| e.into_inner()).values()
+        .filter(|a| a.kind != "baixando" || (Some(a.name.as_str()) != mini.as_deref() && *a.done.lock().unwrap_or_else(|e| e.into_inner()) >= 8 * 1024 * 1024))
         .map(|a| a.to_json()).collect()
 }
 
 pub fn cancelar_transferencia(dav: &Option<Arc<WebDav>>, id: &str) -> bool {
     let Some(d) = dav else { return false };
-    let act = d.active.lock().unwrap().get(id).cloned();
+    let act = d.active.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned();
     let Some(a) = act else { return false };
     let Some(c) = &a.cancel else { return false };
     c.store(true, Ordering::SeqCst);
@@ -1415,12 +1561,12 @@ mod tests {
             Part { msg_id: 1, size: 100, ..Default::default() },
             Part { msg_id: 2, size: 100, ..Default::default() },
         ];
-        { let mut ix = eng.index.lock().unwrap(); ix.put_file("/two.bin", 200, parts, now_ms()).unwrap(); }
-        let before = eng.index.lock().unwrap().to_json()["nodes"].clone();
+        { let mut ix = eng.index.lock().unwrap_or_else(|e| e.into_inner()); ix.put_file("/two.bin", 200, parts, now_ms()).unwrap(); }
+        let before = eng.index.lock().unwrap_or_else(|e| e.into_inner()).to_json()["nodes"].clone();
         tratar_falha_leitura(&eng, "/two.bin", &EL::Missing("Message not found".into()));
         tratar_falha_leitura(&eng, "/two.bin", &EL::Transient("timeout".into()));
         {
-            let ix = eng.index.lock().unwrap();
+            let ix = eng.index.lock().unwrap_or_else(|e| e.into_inner());
             assert_eq!(ix.stats().files, 1);
             assert_eq!(ix.get("/two.bin").unwrap().parts.len(), 2);
             assert_eq!(ix.to_json()["nodes"], before);
@@ -1430,7 +1576,7 @@ mod tests {
         req.method = "GET".into();
         req.path = "/two.bin".into();
         let _ = dav.get(&mut req, false).await;
-        let ix = eng.index.lock().unwrap();
+        let ix = eng.index.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(ix.stats().files, 1);
         assert_eq!(ix.get("/two.bin").unwrap().parts.len(), 2, "GET failure must not delete the other part");
         drop(ix);
@@ -1446,7 +1592,7 @@ mod tests {
         req.path = "/bad.bin".into();
         let res = dav.put(&mut req).await;
         assert_eq!(res.unwrap_err().0, 400);
-        assert!(eng.index.lock().unwrap().get("/bad.bin").is_none());
+        assert!(eng.index.lock().unwrap_or_else(|e| e.into_inner()).get("/bad.bin").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1455,14 +1601,14 @@ mod tests {
         let dir = temp_dir("put-locked");
         let mut cfg = Config::load(&dir);
         cfg.set("cifrar", true);
-        cfg.save();
+        let _ = cfg.save();
         let eng = test_engine(&dir, Config::load(&dir));
         let dav = WebDav::new(eng.clone());
         let mut req = req_teste(b"secret", false, Some(6)).await;
         req.path = "/secret.txt".into();
         let res = dav.put(&mut req).await;
         assert_eq!(res.unwrap_err().0, 423);
-        assert!(eng.index.lock().unwrap().get("/secret.txt").is_none());
+        assert!(eng.index.lock().unwrap_or_else(|e| e.into_inner()).get("/secret.txt").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1475,7 +1621,7 @@ mod tests {
         req.path = "/TeraCopyTestFile-1".into();
         let res = dav.put(&mut req).await;
         assert!(res.is_err(), "old probe must not return a silent 201 success");
-        assert!(eng.index.lock().unwrap().get("/TeraCopyTestFile-1").is_none());
+        assert!(eng.index.lock().unwrap_or_else(|e| e.into_inner()).get("/TeraCopyTestFile-1").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
