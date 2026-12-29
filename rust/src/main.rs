@@ -92,12 +92,19 @@ fn achar_vendor(exe_dir: &std::path::Path, name: &str) -> PathBuf {
 /// The WebView may only show the bundled app page. Parsing the authority strictly rejects foreign
 /// hosts, user-info tricks and the old `http://t2d.localhost...` prefix bypass.
 fn navegacao_permitida(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("t2d://") else { return false };
+    let (rest, host) = if let Some(r) = url.strip_prefix("t2d://") {
+        (r, "localhost")
+    } else if let Some(r) = url.strip_prefix("http://") {
+        // Wry serves the custom `t2d` protocol on WebView2 through this workaround host.
+        (r, "t2d.localhost")
+    } else {
+        return false;
+    };
     let (authority, path) = match rest.split_once('/') {
         Some((a, p)) => (a, p),
         None => (rest, ""),
     };
-    if !authority.eq_ignore_ascii_case("localhost") { return false; }
+    if !authority.eq_ignore_ascii_case(host) { return false; }
     let path = path.split('#').next().unwrap_or(path);
     path.is_empty() || path == "index.html"
 }
@@ -279,12 +286,21 @@ mod tests {
     fn navigation_allows_only_the_local_app_page() {
         assert!(navegacao_permitida("t2d://localhost/index.html"));
         assert!(navegacao_permitida("t2d://localhost/index.html#section"));
-        assert!(!navegacao_permitida("t2d://localhost.evil.test/index.html"));
-        assert!(!navegacao_permitida("t2d://evil.test/index.html"));
-        assert!(!navegacao_permitida("t2d://localhost@evil.test/index.html"));
+        // WebView2 receives the wry custom-scheme workaround URL for the initial page.
+        assert!(navegacao_permitida("http://t2d.localhost/index.html"));
+        assert!(navegacao_permitida("http://T2D.LOCALHOST/"));
+        assert!(navegacao_permitida("http://t2d.localhost/index.html#section"));
+        assert!(!navegacao_permitida("http://t2d.localhost:8080/index.html"));
+        assert!(!navegacao_permitida("http://user@t2d.localhost/index.html"));
+        assert!(!navegacao_permitida("https://t2d.localhost/index.html"));
+        assert!(!navegacao_permitida("http://t2d.localhost/other.html"));
+        assert!(!navegacao_permitida("http://t2d.localhost/index.html?x=1"));
         assert!(!navegacao_permitida("http://t2d.localhost.evil.test/"));
         assert!(!navegacao_permitida("http://t2d.localhost@evil.test/"));
         assert!(!navegacao_permitida("t2d://localhost/index.html?x=1"));
+        assert!(!navegacao_permitida("t2d://localhost.evil.test/index.html"));
+        assert!(!navegacao_permitida("t2d://evil.test/index.html"));
+        assert!(!navegacao_permitida("t2d://localhost@evil.test/index.html"));
         assert!(!navegacao_permitida("https://github.com/"));
     }
 
