@@ -125,11 +125,11 @@ impl Mounter {
     }
 
     pub fn has_rclone(&self) -> bool { self.rclone_path.exists() }
-    pub fn current_letter(&self) -> Option<char> { *self.letter.lock().unwrap() }
-    pub fn current_mode(&self) -> Option<String> { self.mode.lock().unwrap().clone() }
+    pub fn current_letter(&self) -> Option<char> { *self.letter.lock().unwrap_or_else(|e| e.into_inner()) }
+    pub fn current_mode(&self) -> Option<String> { self.mode.lock().unwrap_or_else(|e| e.into_inner()).clone() }
 
     fn empty_conf(&self) -> PathBuf {
-        let dir = self.cache_dir.lock().unwrap().clone();
+        let dir = self.cache_dir.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let _ = fs::create_dir_all(&dir);
         let p = dir.join("rclone-vazio.conf");
         if !p.exists() { let _ = fs::write(&p, ""); }
@@ -154,7 +154,7 @@ impl Mounter {
     }
 
     async fn mount_rclone(&self, letter: char, port: u16, token: &str, label: &str, cache_gb: i64, com_cache: bool) -> Result<(String, char), String> {
-        let cache_dir = self.cache_dir.lock().unwrap().clone();
+        let cache_dir = self.cache_dir.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let tmp = cache_dir.join("tmp");
         let _ = fs::create_dir_all(&tmp);
         let empty_conf = self.empty_conf();
@@ -163,7 +163,7 @@ impl Mounter {
         let plan = planejar_rclone(letter, port, token, label, cache_gb, com_cache, rc_port, rc_port.map(|_| rc_pass.as_str()), &tmp, &cache_dir, &empty_conf);
         (self.log)(format!("Mounting with rclone at {}: {}", letter, if com_cache { "(disk cache)" } else { "(write cache, reads direct)" }));
         // Never overwrite a live child handle: that would orphan the old rclone process.
-        if let Some(mut old) = self.proc.lock().unwrap().take() {
+        if let Some(mut old) = self.proc.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let pid = old.id();
             let _ = old.kill();
             let _ = comando("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).output();
@@ -174,14 +174,14 @@ impl Mounter {
         for (k, v) in &plan.env { cmd.env(k, v); }
         let mut child = match cmd.spawn() {
             Ok(c) => c,
-            Err(e) => { *self.rc.lock().unwrap() = None; return Err(format!("rclone could not start: {}", e)); }
+            Err(e) => { *self.rc.lock().unwrap_or_else(|e| e.into_inner()) = None; return Err(format!("rclone could not start: {}", e)); }
         };
         if let Some(p) = rc_port {
             use base64::Engine;
             let auth = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("tele2drive:{}", rc_pass)));
-            *self.rc.lock().unwrap() = Some(RcInfo { url: format!("http://127.0.0.1:{}", p), auth });
+            *self.rc.lock().unwrap_or_else(|e| e.into_inner()) = Some(RcInfo { url: format!("http://127.0.0.1:{}", p), auth });
         } else {
-            *self.rc.lock().unwrap() = None;
+            *self.rc.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
         let log = self.log.clone();
         // Forward every rclone line, including write/read errors. Never hide a failure just
@@ -206,19 +206,19 @@ impl Mounter {
                 }
             });
         }
-        *self.proc.lock().unwrap() = Some(child);
+        *self.proc.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
         for _ in 0..60 {
             if drive_exists(letter) {
-                *self.mode.lock().unwrap() = Some("rclone".into());
-                *self.letter.lock().unwrap() = Some(letter);
+                *self.mode.lock().unwrap_or_else(|e| e.into_inner()) = Some("rclone".into());
+                *self.letter.lock().unwrap_or_else(|e| e.into_inner()) = Some(letter);
                 return Ok(("rclone".into(), letter));
             }
             {
-                let mut p = self.proc.lock().unwrap();
+                let mut p = self.proc.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(ch) = p.as_mut() {
                     if let Ok(Some(st)) = ch.try_wait() {
                         *p = None;
-                        *self.rc.lock().unwrap() = None;
+                        *self.rc.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         return Err(format!("rclone could not mount (exit {})", st.code().unwrap_or(-1)));
                     }
                 }
@@ -235,7 +235,7 @@ impl Mounter {
     }
 
     async fn unmount_inner(&self) -> Result<(), String> {
-        let rc = self.rc.lock().unwrap().clone();
+        let rc = self.rc.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut queue_empty = rc.is_none();
         let mut quit_ok = false;
         if let Some(rc) = rc {
@@ -251,7 +251,7 @@ impl Mounter {
         if quit_ok {
             for _ in 0..50 {
                 {
-                    let mut p = self.proc.lock().unwrap();
+                    let mut p = self.proc.lock().unwrap_or_else(|e| e.into_inner());
                     match p.as_mut() {
                         Some(ch) => match ch.try_wait() {
                             Ok(Some(_)) => { *p = None; exited = true; break; }
@@ -264,7 +264,7 @@ impl Mounter {
             }
         }
         if !exited {
-            let child = self.proc.lock().unwrap().take();
+            let child = self.proc.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some(mut ch) = child {
                 let pid = ch.id();
                 if !queue_empty {
@@ -278,30 +278,30 @@ impl Mounter {
                 let _ = comando("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).output();
             }
         }
-        *self.mode.lock().unwrap() = None;
-        *self.letter.lock().unwrap() = None;
-        *self.rc.lock().unwrap() = None;
+        *self.mode.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.letter.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.rc.lock().unwrap_or_else(|e| e.into_inner()) = None;
         Ok(())
     }
 
     /// True when rclone exited on its own (crash or killed outside the app). Clears the mount state.
     pub fn checar_saida(&self) -> bool {
         if self.current_mode().as_deref() != Some("rclone") { return false; }
-        let mut p = self.proc.lock().unwrap();
+        let mut p = self.proc.lock().unwrap_or_else(|e| e.into_inner());
         let saiu = match p.as_mut() { Some(ch) => matches!(ch.try_wait(), Ok(Some(_))), None => true };
         if saiu {
             *p = None;
             drop(p);
-            *self.mode.lock().unwrap() = None;
-            *self.letter.lock().unwrap() = None;
-            *self.rc.lock().unwrap() = None;
+            *self.mode.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *self.letter.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *self.rc.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
         saiu
     }
 
     /// Uploads waiting in rclone's cache. Returns the queue objects.
     pub fn fila_rclone(&self) -> Vec<serde_json::Value> {
-        let rc = self.rc.lock().unwrap().clone();
+        let rc = self.rc.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let Some(rc) = rc else { return Vec::new() };
         let Ok(v) = rc_post(&rc, "vfs/queue", "{}", 1500) else { return Vec::new() };
         v.get("queue").and_then(|q| q.as_array()).map(|arr| arr.iter().map(|q| serde_json::json!({
