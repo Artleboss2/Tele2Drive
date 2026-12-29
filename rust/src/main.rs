@@ -14,6 +14,7 @@ mod pool;
 mod previas;
 mod renderer_assets;
 mod telegram;
+mod theme;
 mod updater;
 mod util;
 mod webdav;
@@ -32,6 +33,8 @@ use wry::WebViewBuilder;
 enum UserEvent {
     Eval(String),
     Estado,
+    Tema(String),
+    Sair,
 }
 
 const BRIDGE_JS: &str = r#"
@@ -59,7 +62,7 @@ const BRIDGE_JS: &str = r#"
     'cancelarTransferencia','montar','desmontar','instalarWinfsp','abrirUnidade','letras','backup','conversas',
     'salvarSync','sincronizar','buscarMudancas','reativarPasta','esquecerPasta','sair','abrirDados','opcoes',
     'salvarOpcoes','escolherPastaCache','validarChaveApi','salvarChaveApi','limparChaveApi','cifraLigar',
-    'cifraDesligar','cifraDesbloquear','cifraTrocar','verificarAtualizacao','ignorarAtualizacao','abrirAtualizacao',
+    'cifraDesligar','cifraDesbloquear','cifraTrocar','verificarAtualizacao','ignorarAtualizacao','abrirAtualizacao','instalarAtualizacao',
     'poolAtivar','poolEnviarCodigo','poolEntrar','poolSenha','poolCancelarLogin','poolRemover','poolCriarBots','poolImportarBots'];
   var api = {};
   names.forEach(function(n){ api[n] = function(){ return call(n, Array.prototype.slice.call(arguments)); }; });
@@ -101,6 +104,41 @@ fn navegacao_permitida(url: &str) -> bool {
 
 fn ipc_token_valido(v: &Value, esperado: &str) -> bool {
     !esperado.is_empty() && v.get("token").and_then(|t| t.as_str()) == Some(esperado)
+}
+
+/// Decodes the optional `cor=%23rrggbb` query parameter used for live theme previews. Invalid or
+/// missing values return None so the saved accent color is used.
+fn cor_do_query(query: &str) -> Option<String> {
+    for kv in query.split('&') {
+        let Some(raw) = kv.strip_prefix("cor=") else { continue };
+        let b = raw.as_bytes();
+        let mut out = Vec::with_capacity(b.len());
+        let mut i = 0usize;
+        while i < b.len() {
+            if b[i] == b'%' {
+                if i + 2 >= b.len() { return None; }
+                let hex = |c: u8| -> Option<u8> {
+                    match c { b'0'..=b'9' => Some(c - b'0'), b'a'..=b'f' => Some(c - b'a' + 10), b'A'..=b'F' => Some(c - b'A' + 10), _ => None }
+                };
+                let hi = hex(b[i + 1])?;
+                let lo = hex(b[i + 2])?;
+                out.push(hi * 16 + lo);
+                i += 3;
+            } else { out.push(b[i]); i += 1; }
+        }
+        let s = String::from_utf8(out).ok()?;
+        if let Ok(c) = theme::normalizar_cor(&s) { return Some(c); }
+        return None;
+    }
+    None
+}
+
+fn resposta_http(status: u16, mime: &str, body: std::borrow::Cow<'static, [u8]>) -> wry::http::Response<std::borrow::Cow<'static, [u8]>> {
+    wry::http::Response::builder()
+        .status(status)
+        .header("Content-Type", mime)
+        .header("Cache-Control", "no-store")
+        .body(body).unwrap()
 }
 
 fn instalar_winfsp(engine: &Engine) -> bool {
@@ -181,7 +219,6 @@ async fn handle_ipc(engine: Arc<Engine>, ch: &str, args: Value) -> Result<Value,
         "salvarOpcoes" => { let o = args.get(0).cloned().unwrap_or(json!({})); engine.salvar_opcoes(o).await }
         "escolherPastaCache" => {
             let inicial = engine.pasta_cache().to_string_lossy().to_string();
-            let e = engine.clone();
             let r = tokio::task::spawn_blocking(move || escolher_pasta(&inicial)).await.map_err(|e| e.to_string())?;
             match r {
                 Some(p) => {
@@ -229,6 +266,7 @@ async fn handle_ipc(engine: Arc<Engine>, ch: &str, args: Value) -> Result<Value,
         }
         "ignorarAtualizacao" => engine.ignorar_atualizacao(&arg_str(0).unwrap_or_default()),
         "abrirAtualizacao" => engine.abrir_atualizacao(),
+        "instalarAtualizacao" => engine.instalar_atualizacao().await,
         _ => Err(format!("Unknown action: {}", ch)),
     }
 }
@@ -248,6 +286,16 @@ mod tests {
         assert!(!navegacao_permitida("http://t2d.localhost@evil.test/"));
         assert!(!navegacao_permitida("t2d://localhost/index.html?x=1"));
         assert!(!navegacao_permitida("https://github.com/"));
+    }
+
+    #[test]
+    fn theme_query_accepts_only_valid_hex_colors() {
+        assert_eq!(cor_do_query("cor=%2312ab34").as_deref(), Some("#12ab34"));
+        assert_eq!(cor_do_query("cor=#12AB34").as_deref(), Some("#12ab34"));
+        assert_eq!(cor_do_query("x=1&cor=%2300ff00&y=2").as_deref(), Some("#00ff00"));
+        assert_eq!(cor_do_query("cor=red"), None);
+        assert_eq!(cor_do_query("cor=%23123456%3Bcolor:red"), None);
+        assert_eq!(cor_do_query(""), None);
     }
 
     #[test]
@@ -287,14 +335,29 @@ fn main() {
         _ => exe_dir.join("Tele2Drive-dados"),
     };
     let _ = std::fs::create_dir_all(&data_dir);
-    let _instance_lock = match instance_lock::InstanceLock::acquire(&data_dir) {
-        Ok(l) => l,
-        Err(e) => {
-            instance_lock::show_error("Tele2Drive", &e);
-            eprintln!("{}", e);
-            return;
+    let atualizado_arg = std::env::args().any(|a| a == "--updated");
+    let _instance_lock = {
+        let mut tentativas = 0u32;
+        loop {
+            match instance_lock::InstanceLock::acquire(&data_dir) {
+                Ok(l) => break l,
+                Err(e) => {
+                    // The old version is exiting after the in-place update: wait briefly for it.
+                    if atualizado_arg && tentativas < 80 {
+                        tentativas += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        continue;
+                    }
+                    instance_lock::show_error("Tele2Drive", &e);
+                    eprintln!("{}", e);
+                    return;
+                }
+            }
         }
     };
+    // Remove old executable versions and staged update leftovers (also retries while Windows is
+    // still releasing the old file).
+    if exe_dir.exists() { crate::updater::spawn_cleanup_old_versions(exe_dir.clone()); }
     let rclone_path = achar_vendor(&exe_dir, "rclone.exe");
     let winfsp_msi = achar_vendor(&exe_dir, "winfsp.msi");
     let cfg = Config::load(&data_dir);
@@ -314,7 +377,7 @@ fn main() {
         rt.handle().clone(),
     );
 
-    let icon = renderer_assets::window_icon();
+    let icon = renderer_assets::window_icon_for(&engine.cor_tema());
     let mut builder = WindowBuilder::new()
         .with_title("Tele2Drive")
         .with_inner_size(LogicalSize::new(1040.0, 700.0))
@@ -333,6 +396,7 @@ fn main() {
     let bridge_token = util::rand_hex(16);
     let bridge_js = BRIDGE_JS.replace("__T2D_TOKEN__", &bridge_token);
     let ipc_esperado = bridge_token.clone();
+    let proto_engine = engine.clone();
     let webview = WebViewBuilder::new()
         .with_initialization_script(&bridge_js)
         .with_ipc_handler(move |req: wry::http::Request<String>| {
@@ -346,7 +410,11 @@ fn main() {
                 let id = v.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
                 let ch = v.get("ch").and_then(|x| x.as_str()).unwrap_or("").to_string();
                 let args = v.get("args").cloned().unwrap_or_else(|| json!([]));
-                let js = match handle_ipc(eng.clone(), &ch, args).await {
+                let r = handle_ipc(eng.clone(), &ch, args).await;
+                if r.is_ok() && ch == "salvarOpcoes" {
+                    let _ = px.send_event(UserEvent::Tema(eng.cor_tema()));
+                }
+                let js = match r {
                     Ok(data) => {
                         let d = serde_json::to_string(&data).unwrap_or_else(|_| "null".into());
                         format!("window.__t2d&&window.__t2d.resolve({},true,{});", id, d)
@@ -360,18 +428,23 @@ fn main() {
                 let _ = px.send_event(UserEvent::Eval(js));
             });
         })
-        .with_custom_protocol("t2d".to_string(), |_id, req: wry::http::Request<Vec<u8>>| {
+        .with_custom_protocol("t2d".to_string(), move |_id, req: wry::http::Request<Vec<u8>>| {
             let path = req.uri().path().to_string();
-            match renderer_assets::asset(&path) {
-                Some((mime, bytes)) => wry::http::Response::builder()
-                    .status(200)
-                    .header("Content-Type", mime)
-                    .header("Cache-Control", "no-store")
-                    .body(std::borrow::Cow::Borrowed(bytes)).unwrap(),
-                None => wry::http::Response::builder()
-                    .status(404)
-                    .header("Content-Type", "text/plain")
-                    .body(std::borrow::Cow::Borrowed(&b"not found"[..])).unwrap(),
+            let query = req.uri().query().unwrap_or("");
+            let cor = cor_do_query(query).unwrap_or_else(|| proto_engine.cor_tema());
+            match path.as_str() {
+                "/theme.css" => {
+                    let css = renderer_assets::theme_css(&cor);
+                    resposta_http(200, "text/css; charset=utf-8", std::borrow::Cow::Owned(css.into_bytes()))
+                }
+                "/theme-icon.png" => {
+                    let png = renderer_assets::theme_icon_png(&cor);
+                    resposta_http(200, "image/png", std::borrow::Cow::Owned(png))
+                }
+                _ => match renderer_assets::asset(&path) {
+                    Some((mime, bytes)) => resposta_http(200, mime, std::borrow::Cow::Borrowed(bytes)),
+                    None => resposta_http(404, "text/plain", std::borrow::Cow::Borrowed(&b"not found"[..])),
+                },
             }
         })
         .with_navigation_handler(|url| navegacao_permitida(&url))
@@ -382,7 +455,7 @@ fn main() {
     // after any login (QR, phone or saved session): mount the drive automatically when enabled
     {
         let e = engine.clone();
-        *engine.on_logged_in.lock().unwrap() = Box::new(move || {
+        *engine.on_logged_in.lock().unwrap_or_else(|e| e.into_inner()) = Box::new(move || {
             let e2 = e.clone();
             let rt2 = e.rt.clone();
             rt2.spawn(async move {
@@ -405,6 +478,8 @@ fn main() {
     }
 
     let loop_engine = engine.clone();
+    let proxy_sair = proxy.clone();
+    let mut fechando = false;
     event_loop.run(move |event, _elwt, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
@@ -413,14 +488,28 @@ fn main() {
                 let _ = webview.evaluate_script(&format!("window.__t2d&&window.__t2d.emit('estado',{});", st));
             }
             Event::UserEvent(UserEvent::Eval(js)) => { let _ = webview.evaluate_script(&js); }
+            Event::UserEvent(UserEvent::Tema(cor)) => {
+                let ic = renderer_assets::window_icon_for(&cor);
+                window.set_window_icon(ic.clone());
+                #[cfg(windows)]
+                {
+                    use tao::platform::windows::WindowExtWindows;
+                    window.set_taskbar_icon(ic);
+                }
+            }
+            Event::UserEvent(UserEvent::Sair) => { *control_flow = ControlFlow::Exit; }
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
-                // Never let a stuck network backup freeze the window forever: unmount/backup gets a
-                // bounded grace period, then the process exits.
-                let finished = rt.block_on(async {
-                    tokio::time::timeout(std::time::Duration::from_secs(20), loop_engine.shutdown()).await.is_ok()
+                // Never block the UI thread on shutdown or on a remote backup (F-38). Hide the
+                // window, stop local work with a short bounded wait, then exit on the event.
+                if fechando { return; }
+                fechando = true;
+                window.set_visible(false);
+                let e = loop_engine.clone();
+                let px = proxy_sair.clone();
+                rt.spawn(async move {
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(12), e.shutdown()).await;
+                    let _ = px.send_event(UserEvent::Sair);
                 });
-                if !finished { loop_engine.log("Closing timed out while stopping the drive; exiting now."); }
-                *control_flow = ControlFlow::Exit;
             }
             _ => {}
         }
