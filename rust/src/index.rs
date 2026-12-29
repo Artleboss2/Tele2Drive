@@ -1,11 +1,17 @@
 // Index of the drive (ported from src/index-store.js + the merge part of src/sync.js):
 // folders/files -> Telegram messages, saved locally as indice.json and backed up in the channel.
-use crate::util::{base_of, key_of, now_ms, parent_of};
+use crate::util::{base_of, key_of, now_ms, parent_of, rand_hex};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::PathBuf;
+
+/// Tombstones older than this are discarded on save/merge (F-45).
+const TOMB_TTL_MS: i64 = 30 * 24 * 3600 * 1000;
+/// Timestamps further in the future than this are not trusted for deletions (F-09).
+const CLOCK_SKEW_MS: i64 = 5 * 60 * 1000;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct Chat {
@@ -73,11 +79,221 @@ pub struct IndexStore {
     pub rev: i64,
     pub meta: Map<String, Value>,
     notify: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+    dirty: bool,
+}
+
+fn validar_path_index(p: &str) -> Result<(), String> {
+    if p == "/" { return Ok(()); }
+    if !p.starts_with('/') { return Err(format!("invalid index path: {}", p)); }
+    if p.ends_with('/') { return Err(format!("invalid index path: {}", p)); }
+    if p.contains('\\') || p.contains('\0') { return Err(format!("unsafe index path: {}", p)); }
+    for seg in p[1..].split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." { return Err(format!("unsafe index path: {}", p)); }
+        if seg.chars().any(|c| (c as u32) < 0x20 || c == '\u{7f}') { return Err(format!("invalid index path: {}", p)); }
+        if seg.chars().any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*')) {
+            return Err(format!("unsafe index path: {}", p));
+        }
+        if seg.ends_with('.') || seg.ends_with(' ') { return Err(format!("invalid index path: {}", p)); }
+    }
+    if crate::util::norm(p) != p { return Err(format!("non-normalized index path: {}", p)); }
+    Ok(())
+}
+
+fn validar_parte(pt: &Part) -> Result<(), String> {
+    if pt.msg_id <= 0 { return Err("part msgId must be positive".into()); }
+    if pt.size < 0 { return Err("part size must not be negative".into()); }
+    if let Some(cx) = &pt.cx {
+        if cx.is_empty() || cx.len() > 1024 { return Err("invalid part encryption field".into()); }
+    }
+    if let Some(ch) = &pt.chat {
+        if ch.kind.is_empty() || ch.kind.len() > 32 { return Err("invalid part chat type".into()); }
+        if let Some(id) = &ch.id {
+            if id.is_empty() || id.len() > 64 { return Err("invalid part chat id".into()); }
+        }
+        if let Some(h) = &ch.hash {
+            if h.is_empty() || h.len() > 64 { return Err("invalid part chat hash".into()); }
+        }
+    }
+    if let Some(thumb) = &pt.thumb {
+        if thumb.len() > 2048 { return Err("invalid part thumb".into()); }
+    }
+    Ok(())
+}
+
+fn validar_node_index(n: &Node) -> Result<(), String> {
+    validar_path_index(&n.path)?;
+    if n.path == "/" && !n.is_dir() { return Err("root node must be a folder".into()); }
+    if n.mtime < 0 || n.ctime < 0 { return Err(format!("negative timestamp on {}", n.path)); }
+    match n.kind.as_str() {
+        "dir" => {
+            if n.size != 0 || !n.parts.is_empty() || n.empty {
+                return Err(format!("folder node has file fields: {}", n.path));
+            }
+        }
+        "file" => {
+            if n.size < 0 { return Err(format!("negative size on {}", n.path)); }
+            if n.empty && (n.size != 0 || !n.parts.is_empty()) {
+                return Err(format!("empty file has size or parts: {}", n.path));
+            }
+            if n.size > 0 && n.parts.is_empty() {
+                return Err(format!("file has bytes but no parts: {}", n.path));
+            }
+            let mut soma = 0i64;
+            for pt in &n.parts {
+                validar_parte(pt).map_err(|e| format!("{}: {}", n.path, e))?;
+                soma = soma.checked_add(pt.size).ok_or_else(|| format!("part sizes overflow on {}", n.path))?;
+            }
+            if soma != n.size {
+                return Err(format!("part sizes do not match file size on {}", n.path));
+            }
+        }
+        _ => return Err(format!("invalid node type on {}", n.path)),
+    }
+    Ok(())
+}
+
+/// Validates the whole document before mutating any index state. Returns (rev, meta, sorted nodes).
+fn validar_payload_indice(data: &Value) -> Result<(i64, Map<String, Value>, Vec<Node>), String> {
+    let obj = data.as_object().ok_or_else(|| "index root must be an object".to_string())?;
+    let ver = obj.get("version").and_then(|v| v.as_i64()).ok_or_else(|| "missing index schema version".to_string())?;
+    if ver != 1 { return Err(format!("unsupported index schema version {}", ver)); }
+    let arr = obj.get("nodes").and_then(|v| v.as_array()).ok_or_else(|| "index nodes must be an array".to_string())?;
+    let meta = match obj.get("meta") {
+        Some(v) => v.as_object().cloned().ok_or_else(|| "index meta must be an object".to_string())?,
+        None => Map::new(),
+    };
+    if let Some(t) = meta.get("tombstones") {
+        let o = t.as_object().ok_or_else(|| "index tombstones must be an object".to_string())?;
+        for (k, v) in o {
+            if v.as_i64().is_none() { return Err(format!("invalid tombstone for {}", k)); }
+        }
+    }
+    let rev = match obj.get("rev") {
+        Some(v) => v.as_i64().ok_or_else(|| "index rev must be an integer".to_string())?,
+        None => 0,
+    };
+    if rev < 0 { return Err("index rev must not be negative".into()); }
+
+    let mut nodes: Vec<Node> = Vec::new();
+    let mut vistos: HashSet<String> = HashSet::new();
+    let mut kinds: HashMap<String, String> = HashMap::new();
+    kinds.insert("/".to_string(), "dir".to_string());
+    let mut root_visto = false;
+    for (i, v) in arr.iter().enumerate() {
+        let n: Node = serde_json::from_value(v.clone()).map_err(|e| format!("invalid node at index {}: {}", i, e))?;
+        validar_node_index(&n).map_err(|e| format!("invalid node at index {}: {}", i, e))?;
+        let k = key_of(&n.path);
+        if k == "/" {
+            if root_visto { return Err("duplicate root node".into()); }
+            root_visto = true;
+            continue;
+        }
+        if !vistos.insert(k.clone()) { return Err(format!("duplicate node path: {}", n.path)); }
+        kinds.insert(k, n.kind.clone());
+        nodes.push(n);
+    }
+    // Shallow paths first so every parent is inserted before its children.
+    nodes.sort_by(|a, b| {
+        let da = a.path.matches('/').count();
+        let db = b.path.matches('/').count();
+        da.cmp(&db).then_with(|| a.path.len().cmp(&b.path.len())).then_with(|| a.path.cmp(&b.path))
+    });
+    let mut presentes: HashSet<String> = HashSet::new();
+    presentes.insert("/".to_string());
+    for n in &nodes {
+        let k = key_of(&n.path);
+        let pk = key_of(&parent_of(&n.path));
+        if !presentes.contains(&pk) {
+            return Err(format!("unreachable node path: {}", n.path));
+        }
+        match kinds.get(&pk).map(|s| s.as_str()) {
+            Some("dir") => {}
+            Some(_) => return Err(format!("parent of {} is a file", n.path)),
+            None => return Err(format!("missing parent of {}", n.path)),
+        }
+        presentes.insert(k);
+    }
+    Ok((rev, meta, nodes))
+}
+
+fn tomb_efetivo(at: i64, now: i64, ttl: i64) -> bool {
+    at > 0 && at <= now.saturating_add(CLOCK_SKEW_MS) && now.saturating_sub(at) <= ttl
+}
+
+fn prune_tombstones_meta(meta: &mut Map<String, Value>, now: i64) {
+    let mut remover = false;
+    if let Some(Value::Object(o)) = meta.get_mut("tombstones") {
+        o.retain(|_, v| v.as_i64().map(|at| tomb_efetivo(at, now, TOMB_TTL_MS)).unwrap_or(false));
+        remover = o.is_empty();
+    }
+    if remover { meta.remove("tombstones"); }
+}
+
+fn escrever_verificado(tmp: &std::path::Path, dest: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    let res: Result<(), String> = (|| {
+        let mut f = OpenOptions::new().write(true).create_new(true).open(tmp)
+            .map_err(|e| format!("could not create temporary file {}: {}", tmp.display(), e))?;
+        f.write_all(bytes).map_err(|e| format!("could not write {}: {}", tmp.display(), e))?;
+        f.sync_all().map_err(|e| format!("could not sync {}: {}", tmp.display(), e))?;
+        drop(f);
+        let lido = fs::read(tmp).map_err(|e| format!("could not read back {}: {}", tmp.display(), e))?;
+        if lido != bytes { return Err(format!("temporary file verification failed: {}", tmp.display())); }
+        fs::rename(tmp, dest).map_err(|e| format!("could not replace {}: {}", dest.display(), e))?;
+        let final_lido = fs::read(dest).map_err(|e| format!("could not read back {}: {}", dest.display(), e))?;
+        if final_lido != bytes { return Err(format!("saved file verification failed: {}", dest.display())); }
+        Ok(())
+    })();
+    if res.is_err() { let _ = fs::remove_file(tmp); }
+    res
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in bytes { h ^= *b as u64; h = h.wrapping_mul(0x100000001b3); }
+    h
+}
+
+fn data_utc(ms: i64) -> String {
+    let days = ms.max(0).div_euclid(86_400_000);
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y0 = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let y = y0 + if m <= 2 { 1 } else { 0 };
+    format!("{:04}-{:02}-{:02}", y, m, d)
+}
+
+fn conflict_path(loser: &Node, ocupados: &HashSet<String>) -> String {
+    let parent = parent_of(&loser.path);
+    let base = base_of(&loser.path);
+    let (stem, ext) = match base.rfind('.') {
+        Some(i) if i > 0 => (&base[..i], &base[i..]),
+        _ => (base.as_str(), ""),
+    };
+    let when = if loser.mtime > 0 { loser.mtime } else if loser.ctime > 0 { loser.ctime } else { 0 };
+    let date = data_utc(when);
+    let h = fnv1a(format!("{}|{}|{}", loser.path, loser.assinatura(), loser.parts.len()).as_bytes());
+    let h6 = format!("{:06x}", h & 0xffffff);
+    for i in 0..10000u32 {
+        let suffix = if i == 0 { format!("{}-{}", date, h6) } else { format!("{}-{}-{}", date, h6, i + 1) };
+        let p = if parent == "/" {
+            format!("/{} (conflict {}){}", stem, suffix, ext)
+        } else {
+            format!("{}/{} (conflict {}){}", parent, stem, suffix, ext)
+        };
+        if !ocupados.contains(&key_of(&p)) { return p; }
+    }
+    format!("{} (conflict {}-{} )", loser.path, date, h6)
 }
 
 impl IndexStore {
     pub fn new(file: PathBuf, notify: Option<tokio::sync::mpsc::UnboundedSender<()>>) -> IndexStore {
-        let mut s = IndexStore { file, nodes: HashMap::new(), children: HashMap::new(), rev: 0, meta: Map::new(), notify };
+        let mut s = IndexStore { file, nodes: HashMap::new(), children: HashMap::new(), rev: 0, meta: Map::new(), notify, dirty: false };
         s.reset();
         s
     }
@@ -87,48 +303,83 @@ impl IndexStore {
         self.children.clear();
         self.meta.clear();
         self.rev = 0;
+        self.dirty = false;
         let now = now_ms();
         self.nodes.insert("/".into(), Node { path: "/".into(), kind: "dir".into(), mtime: now, ctime: now, ..Default::default() });
         self.children.insert("/".into(), HashSet::new());
     }
 
+    /// Strict load. Invalid JSON or invalid schema/nodes make it return false and leave memory unchanged.
     pub fn load(&mut self) -> bool {
         let Ok(txt) = fs::read_to_string(&self.file) else { return false };
         let Ok(v) = serde_json::from_str::<Value>(&txt) else { return false };
-        self.from_json(&v);
-        true
+        self.from_json(&v).is_ok()
     }
 
-    pub fn from_json(&mut self, data: &Value) {
+    pub fn from_json(&mut self, data: &Value) -> Result<(), String> {
+        let (rev, meta, nodes) = validar_payload_indice(data)?;
         self.reset();
-        self.rev = data.get("rev").and_then(|v| v.as_i64()).unwrap_or(0);
-        self.meta = data.get("meta").and_then(|v| v.as_object()).cloned().unwrap_or_default();
-        let mut list: Vec<Node> = data.get("nodes").and_then(|v| v.as_array()).map(|a| {
-            a.iter().filter_map(|x| serde_json::from_value::<Node>(x.clone()).ok()).collect()
-        }).unwrap_or_default();
-        list.sort_by_key(|n| n.path.len());
-        for n in list {
+        self.rev = rev;
+        self.meta = meta;
+        for n in nodes {
             if n.path == "/" { continue; }
-            let _ = self.insert(n);
+            if let Err(e) = self.insert(n) {
+                self.reset();
+                return Err(e);
+            }
         }
+        self.dirty = false;
+        Ok(())
     }
 
-    pub fn to_json(&self) -> Value {
+    fn to_json_com_meta(&self, meta: &Map<String, Value>) -> Value {
         let mut nodes: Vec<&Node> = self.nodes.values().collect();
         nodes.sort_by(|a, b| a.path.cmp(&b.path));
-        json!({ "app": "xerife-teledisco", "version": 1, "rev": self.rev, "savedAt": now_ms(), "nodes": nodes, "meta": Value::Object(self.meta.clone()) })
+        json!({ "app": "xerife-teledisco", "version": 1, "rev": self.rev, "savedAt": now_ms(), "nodes": nodes, "meta": Value::Object(meta.clone()) })
     }
 
-    pub fn save_now(&self) {
-        if let Some(dir) = self.file.parent() { let _ = fs::create_dir_all(dir); }
-        let txt = serde_json::to_string(&self.to_json()).unwrap_or_else(|_| "{}".into());
-        let tmp = self.file.with_extension("json.tmp");
-        if fs::write(&tmp, txt).is_ok() { let _ = fs::rename(&tmp, &self.file); }
+    pub fn to_json(&self) -> Value { self.to_json_com_meta(&self.meta) }
+
+    pub fn dirty(&self) -> bool { self.dirty }
+
+    /// Atomic save: unique temp file, fsync, verified read-back, verified rolling .bak, then rename.
+    /// Returns Err without touching the current file when preparation fails (F-12).
+    pub fn save_now(&mut self) -> Result<(), String> {
+        let now = now_ms();
+        let mut meta_saved = self.meta.clone();
+        prune_tombstones_meta(&mut meta_saved, now);
+        let json = self.to_json_com_meta(&meta_saved);
+        let data = serde_json::to_vec(&json).map_err(|e| format!("could not serialize index: {}", e))?;
+        let dir = self.file.parent().ok_or_else(|| "index file has no parent folder".to_string())?.to_path_buf();
+        fs::create_dir_all(&dir).map_err(|e| format!("could not create index folder {}: {}", dir.display(), e))?;
+        let fname = self.file.file_name().and_then(|s| s.to_str()).ok_or_else(|| "invalid index file name".to_string())?.to_string();
+        let bak = dir.join(format!("{}.bak", fname));
+        let sufixo = format!("{}-{}", std::process::id(), rand_hex(6));
+        let tmp = dir.join(format!("{}.tmp-{}", fname, sufixo));
+        let bak_tmp = dir.join(format!("{}.bak.tmp-{}", fname, sufixo));
+        let anterior = match fs::read(&self.file) {
+            Ok(bytes) => {
+                let valido = serde_json::from_slice::<Value>(&bytes).ok()
+                    .map(|v| v.get("version").and_then(|x| x.as_i64()) == Some(1) && v.get("nodes").and_then(|x| x.as_array()).is_some())
+                    .unwrap_or(false);
+                if valido { bytes } else { data.clone() }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => data.clone(),
+            Err(e) => return Err(format!("could not read current index {}: {}", self.file.display(), e)),
+        };
+        // Prepare the rolling backup first, so a backup failure leaves the current index untouched.
+        escrever_verificado(&bak_tmp, &bak, &anterior)
+            .map_err(|e| format!("could not save index backup: {}", e))?;
+        escrever_verificado(&tmp, &self.file, &data)?;
+        self.meta = meta_saved;
+        self.dirty = false;
+        Ok(())
     }
 
+    /// Marks the index dirty and notifies the debounce worker. It never writes synchronously (F-45).
     pub fn changed(&mut self) {
         self.rev += 1;
-        self.save_now();
+        self.dirty = true;
         if let Some(tx) = &self.notify { let _ = tx.send(()); }
     }
 
@@ -171,11 +422,15 @@ impl IndexStore {
     }
 
     fn insert(&mut self, node: Node) -> Result<(), String> {
+        validar_node_index(&node)?;
         let k = key_of(&node.path);
+        if k == "/" { return Err("Cannot insert the root node".into()); }
+        if self.nodes.contains_key(&k) { return Err(format!("Path already exists: {}", node.path)); }
         let pk = key_of(&parent_of(&node.path));
-        if !self.nodes.contains_key(&pk) {
-            let parent = parent_of(&node.path);
-            self.mkdirp(&parent, true)?;
+        match self.nodes.get(&pk) {
+            Some(p) if p.is_dir() => {}
+            Some(_) => return Err(format!("Parent of {} is not a folder", node.path)),
+            None => return Err(format!("Parent folder of {} does not exist", node.path)),
         }
         let is_dir = node.is_dir();
         self.nodes.insert(k.clone(), node);
@@ -227,9 +482,15 @@ impl IndexStore {
             mtime: if mtime > 0 { mtime } else { now },
             ctime: old.as_ref().map(|o| o.ctime).unwrap_or(now),
         };
+        validar_node_index(&node)?;
         let old_parts = old.as_ref().map(|o| o.parts.clone()).unwrap_or_default();
         let k = key_of(&n);
-        if old.is_some() { self.nodes.insert(k.clone(), node); } else { self.insert(node)?; }
+        if old.is_some() {
+            // Replacing an existing file keeps the same path/key; validates parent invariants above.
+            self.nodes.insert(k.clone(), node);
+        } else {
+            self.insert(node)?;
+        }
         self.clear_tomb(&k);
         self.changed();
         Ok(old_parts)
@@ -435,45 +696,88 @@ pub fn mesclar_indices(base: Option<&Value>, local: &Value, remote: &Value) -> (
         }
         m
     }
+    fn tombstones_de(src: &Value, now: i64) -> Map<String, Value> {
+        let mut out = Map::new();
+        if let Some(o) = src.get("meta").and_then(|m| m.get("tombstones")).and_then(|t| t.as_object()) {
+            for (k, v) in o {
+                let at = v.as_i64().unwrap_or(0);
+                guard_tomb(&mut out, k, at, now, TOMB_TTL_MS);
+            }
+        }
+        out
+    }
     let b = mapa(base);
     let l = mapa(Some(local));
     let r = mapa(Some(remote));
     let now = now_ms();
-    const TTL: i64 = 30 * 24 * 3600 * 1000;
-    let mut tombstones: Map<String, Value> = Map::new();
-    for src in [local, remote] {
-        if let Some(o) = src.get("meta").and_then(|m| m.get("tombstones")).and_then(|t| t.as_object()) {
-            for (k, v) in o {
-                let at = v.as_i64().unwrap_or(0);
-                guard_tomb(&mut tombstones, k, at, now, TTL);
-            }
-        }
+    // Only trust timestamps that are not in the future beyond the skew tolerance (F-09).
+    let tl = tombstones_de(local, now);
+    let tr = tombstones_de(remote, now);
+    let mut tombstones: Map<String, Value> = tl.clone();
+    for (k, v) in &tr {
+        guard_tomb(&mut tombstones, k, v.as_i64().unwrap_or(0), now, TOMB_TTL_MS);
     }
     let mut out: HashMap<String, Node> = HashMap::new();
-    let mut keys: HashSet<String> = l.keys().cloned().collect();
-    keys.extend(r.keys().cloned());
+    let mut ocupados: HashSet<String> = l.keys().chain(r.keys()).chain(b.keys()).cloned().collect();
+    let mut keys: Vec<String> = l.keys().chain(r.keys()).cloned().collect::<HashSet<_>>().into_iter().collect();
+    keys.sort();
     for k in keys {
         let (nb, nl, nr) = (b.get(&k), l.get(&k), r.get(&k));
         let (sb, sl, sr) = (nb.map(|n| n.assinatura()), nl.map(|n| n.assinatura()), nr.map(|n| n.assinatura()));
-        let mut pega: Option<Node> = if let (Some(nl), Some(nr)) = (nl, nr) {
-            if sl == sr { Some(nl.clone()) }
-            else if sl == sb { Some(nr.clone()) }
-            else if sr == sb { Some(nl.clone()) }
-            else if nr.mtime > nl.mtime { Some(nr.clone()) } else { Some(nl.clone()) }
-        } else if let Some(nl) = nl {
-            if nb.is_some() && sl == sb { None } else { Some(nl.clone()) }
-        } else if let Some(nr) = nr {
-            if nb.is_some() && sr == sb { None } else { Some(nr.clone()) }
-        } else { None };
-        let tomb_at = tombstones.get(&k).and_then(|v| v.as_i64()).unwrap_or(0);
-        if let Some(n) = &pega {
-            if tomb_at > 0 {
-                let nt = n.mtime.max(n.ctime);
-                if tomb_at >= nt { pega = None; } else { tombstones.remove(&k); }
+        let mut pega: Option<Node> = None;
+        let mut extra: Option<(String, Node)> = None;
+        if let (Some(nl), Some(nr)) = (nl, nr) {
+            if sl == sr {
+                pega = Some(nl.clone());
+            } else if sl == sb {
+                pega = Some(nr.clone());
+            } else if sr == sb {
+                pega = Some(nl.clone());
+            } else {
+                // Both sides edited differently: keep both contents (F-09).
+                // Directories win the original path so children stay reachable; files are conflict-copied.
+                let (winner, loser) = if nl.is_dir() {
+                    (nl.clone(), nr.clone())
+                } else if nr.is_dir() {
+                    (nr.clone(), nl.clone())
+                } else {
+                    // Deterministic winner on every PC, independent of local/remote argument order.
+                    let r_wins = nr.mtime > nl.mtime || (nr.mtime == nl.mtime && sr > sl);
+                    if r_wins { (nr.clone(), nl.clone()) } else { (nl.clone(), nr.clone()) }
+                };
+                if loser.is_dir() {
+                    pega = Some(winner);
+                } else {
+                    let cp = conflict_path(&loser, &ocupados);
+                    let ck = key_of(&cp);
+                    let mut copia = loser.clone();
+                    copia.path = cp;
+                    ocupados.insert(ck.clone());
+                    tombstones.remove(&ck);
+                    extra = Some((ck, copia));
+                    pega = Some(winner);
+                }
             }
+        } else if let Some(nl) = nl {
+            // Only local has the node. A remote deletion only wins when the remote side recorded
+            // an explicit, trusted tombstone and the local copy is unchanged (F-08).
+            let tp = tr.get(&k).and_then(|v| v.as_i64()).unwrap_or(0);
+            if nb.is_some() && sl == sb && tp > 0 { pega = None; } else { pega = Some(nl.clone()); }
+        } else if let Some(nr) = nr {
+            // Only remote has the node. A missing local copy alone is NOT a deletion: require an
+            // explicit trusted local tombstone and an unchanged remote copy, otherwise keep remote.
+            let tp = tl.get(&k).and_then(|v| v.as_i64()).unwrap_or(0);
+            if nb.is_some() && sr == sb && tp > 0 { pega = None; } else { pega = Some(nr.clone()); }
         }
-        if let Some(n) = pega { out.insert(k, n); }
+        if let Some(n) = pega {
+            out.insert(k.clone(), n);
+            tombstones.remove(&k);
+        }
+        if let Some((ck, copia)) = extra {
+            out.insert(ck, copia);
+        }
     }
+    for key in out.keys() { tombstones.remove(key); }
     let meta = mesclar_meta(base.and_then(|x| x.get("meta")), local.get("meta"), remote.get("meta"));
     let mut meta = meta;
     if !tombstones.is_empty() { meta.insert("tombstones".into(), Value::Object(tombstones.clone())); } else { meta.remove("tombstones"); }
@@ -499,8 +803,7 @@ pub fn mesclar_indices(base: Option<&Value>, local: &Value, remote: &Value) -> (
 }
 
 fn guard_tomb(m: &mut Map<String, Value>, k: &str, at: i64, now: i64, ttl: i64) {
-    if at <= 0 { return; }
-    if at > 1_000_000_000_000i64 && now - at > ttl { return; }
+    if !tomb_efetivo(at, now, ttl) { return; }
     let keep = m.get(k).and_then(|v| v.as_i64()).unwrap_or(0).max(at);
     m.insert(k.to_string(), json!(keep));
 }
@@ -772,13 +1075,265 @@ mod tests {
         let node = json["nodes"].as_array().unwrap().iter().find(|n| n["path"] == "/zero.bin").unwrap();
         assert_eq!(node["empty"], json!(true));
         let mut reloaded = IndexStore::new(ix.file.clone(), None);
-        reloaded.from_json(&json);
+        reloaded.from_json(&json).unwrap();
         assert!(reloaded.get("/zero.bin").unwrap().empty);
         assert!(reloaded.list("/").iter().any(|n| n.path == "/zero.bin"));
         ix.put_file("/one.bin", 1, vec![part(3, 1)], 100).unwrap();
         let json = ix.to_json();
         let one = json["nodes"].as_array().unwrap().iter().find(|n| n["path"] == "/one.bin").unwrap();
         assert!(one.get("empty").is_none(), "normal files must not carry the empty marker");
+        cleanup(&ix);
+    }
+
+    fn idx(nodes: Vec<Node>, tombstones: Value) -> Value {
+        json!({ "app": "xerife-teledisco", "version": 1, "rev": 1, "nodes": nodes, "meta": { "tombstones": tombstones } })
+    }
+    fn dir_node(path: &str) -> Node {
+        Node { path: path.into(), kind: "dir".into(), ..Default::default() }
+    }
+    fn file_node(path: &str, size: i64, msg: i64, mtime: i64) -> Node {
+        Node { path: path.into(), kind: "file".into(), size, parts: vec![part(msg, size)], mtime, ctime: mtime, ..Default::default() }
+    }
+    fn find_node<'a>(j: &'a Value, path: &str) -> Option<&'a Value> {
+        j["nodes"].as_array().and_then(|a| a.iter().find(|n| n["path"] == path))
+    }
+
+    #[test]
+    fn merge_missing_local_with_remote_changed_or_unchanged_keeps_remote_without_tombstone() {
+        let base = idx(vec![dir_node("/docs"), file_node("/docs/a.txt", 1, 1, 100)], json!({}));
+        let local = idx(vec![dir_node("/docs")], json!({}));
+        // remote changed (edit on another PC) and local index is missing the node with no tombstone
+        let remote_changed = idx(vec![dir_node("/docs"), file_node("/docs/a.txt", 2, 2, 200)], json!({}));
+        let (merged, igual) = mesclar_indices(Some(&base), &local, &remote_changed);
+        assert!(!igual);
+        let n = find_node(&merged, "/docs/a.txt").expect("remote edit must not be lost (F-08)");
+        assert_eq!(n["parts"][0]["msgId"], json!(2));
+        // remote unchanged and local missing without explicit deletion tombstone: still keep it
+        let remote_same = idx(vec![dir_node("/docs"), file_node("/docs/a.txt", 1, 1, 100)], json!({}));
+        let (merged, _) = mesclar_indices(Some(&base), &local, &remote_same);
+        let n = find_node(&merged, "/docs/a.txt").expect("missing local node without tombstone is not a deletion");
+        assert_eq!(n["parts"][0]["msgId"], json!(1));
+        // sanity: strict loader accepts the merged document
+        let mut ix = temp_store();
+        ix.from_json(&merged).unwrap();
+        assert!(ix.get("/docs/a.txt").is_some());
+        cleanup(&ix);
+    }
+
+    #[test]
+    fn merge_explicit_tombstone_deletes_unchanged_and_edit_wins_over_delete() {
+        let now = now_ms();
+        let base = idx(vec![dir_node("/docs"), file_node("/docs/a.txt", 1, 1, 100)], json!({}));
+        let remote_same = idx(vec![dir_node("/docs"), file_node("/docs/a.txt", 1, 1, 100)], json!({}));
+        let local_deleted = idx(vec![dir_node("/docs")], json!({ "/docs/a.txt": now }));
+        let (merged, _) = mesclar_indices(Some(&base), &local_deleted, &remote_same);
+        assert!(find_node(&merged, "/docs/a.txt").is_none(), "explicit tombstone + unchanged remote deletes");
+        assert!(merged["meta"]["tombstones"].get("/docs/a.txt").is_some(), "tombstone must still propagate");
+        // concurrent remote edit vs local delete: conservative keep of the edited remote file
+        let remote_edited = idx(vec![dir_node("/docs"), file_node("/docs/a.txt", 2, 2, 200)], json!({}));
+        let (merged, _) = mesclar_indices(Some(&base), &local_deleted, &remote_edited);
+        let n = find_node(&merged, "/docs/a.txt").expect("concurrent edit must survive deletion");
+        assert_eq!(n["parts"][0]["msgId"], json!(2));
+        assert!(merged["meta"]["tombstones"].get("/docs/a.txt").is_none(), "kept node clears its tombstone");
+        // symmetric: local unchanged, remote deleted explicitly
+        let (merged, _) = mesclar_indices(Some(&base), &remote_same, &local_deleted);
+        assert!(find_node(&merged, "/docs/a.txt").is_none());
+    }
+
+    #[test]
+    fn merge_concurrent_edits_keep_both_versions_and_are_deterministic() {
+        let base = idx(vec![dir_node("/docs"), file_node("/docs/relatorio.txt", 1, 1, 100)], json!({}));
+        let local = idx(vec![dir_node("/docs"), file_node("/docs/relatorio.txt", 2, 2, 200)], json!({}));
+        let remote = idx(vec![dir_node("/docs"), file_node("/docs/relatorio.txt", 3, 3, 300)], json!({}));
+        let (merged, igual) = mesclar_indices(Some(&base), &local, &remote);
+        assert!(!igual);
+        let nodes = merged["nodes"].as_array().unwrap();
+        let main = find_node(&merged, "/docs/relatorio.txt").unwrap();
+        assert_eq!(main["parts"][0]["msgId"], json!(3), "newest side wins the original path");
+        let conflicts: Vec<&Value> = nodes.iter().filter(|n| n["path"].as_str().unwrap_or("").contains(" (conflict ")).collect();
+        assert_eq!(conflicts.len(), 1, "losing version must be kept as a conflict copy");
+        assert!(conflicts[0]["path"].as_str().unwrap().starts_with("/docs/relatorio (conflict "));
+        assert!(conflicts[0]["path"].as_str().unwrap().ends_with(".txt"));
+        assert_eq!(conflicts[0]["parts"][0]["msgId"], json!(2), "conflict copy keeps the local parts");
+        // Swapping local/remote must produce exactly the same nodes and conflict path.
+        let (merged2, _) = mesclar_indices(Some(&base), &remote, &local);
+        assert_eq!(merged["nodes"], merged2["nodes"]);
+        let mut ix = temp_store();
+        ix.from_json(&merged).unwrap();
+        assert!(ix.get("/docs/relatorio.txt").is_some());
+        let cpath = conflicts[0]["path"].as_str().unwrap().to_string();
+        assert_eq!(ix.get(&cpath).unwrap().parts[0].msg_id, 2);
+        cleanup(&ix);
+    }
+
+    #[test]
+    fn merge_concurrent_edit_same_mtime_has_deterministic_winner() {
+        let base = idx(vec![file_node("/a.txt", 1, 1, 100)], json!({}));
+        let local = idx(vec![file_node("/a.txt", 2, 2, 200)], json!({}));
+        let remote = idx(vec![file_node("/a.txt", 3, 3, 200)], json!({}));
+        let (m1, _) = mesclar_indices(Some(&base), &local, &remote);
+        let (m2, _) = mesclar_indices(Some(&base), &remote, &local);
+        assert_eq!(m1["nodes"], m2["nodes"]);
+        let nodes = m1["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 2);
+        let mut ids: Vec<i64> = nodes.iter().map(|n| n["parts"][0]["msgId"].as_i64().unwrap()).collect();
+        ids.sort();
+        assert_eq!(ids, vec![2, 3]);
+    }
+
+    #[test]
+    fn merge_clock_skew_tombstones_are_conservative() {
+        let now = now_ms();
+        let base = idx(vec![file_node("/a.txt", 1, 1, 100)], json!({}));
+        let remote_same = idx(vec![file_node("/a.txt", 1, 1, 100)], json!({}));
+        // Future tombstone (beyond tolerance) is untrusted and must not delete the node.
+        let local_future_tomb = idx(vec![], json!({ "/a.txt": now + 7 * 24 * 3600 * 1000 }));
+        let (merged, _) = mesclar_indices(Some(&base), &local_future_tomb, &remote_same);
+        assert!(find_node(&merged, "/a.txt").is_some(), "future tombstone must not delete");
+        assert!(merged["meta"]["tombstones"].get("/a.txt").is_none(), "untrusted future tombstone is dropped");
+        // Future-dated unchanged node vs a valid real delete tombstone: deletion must still work.
+        let future_mtime = now + 24 * 3600 * 1000;
+        let base_future = idx(vec![file_node("/a.txt", 1, 1, future_mtime)], json!({}));
+        let remote_future = idx(vec![file_node("/a.txt", 1, 1, future_mtime)], json!({}));
+        let local_deleted = idx(vec![], json!({ "/a.txt": now }));
+        let (merged, _) = mesclar_indices(Some(&base_future), &local_deleted, &remote_future);
+        assert!(find_node(&merged, "/a.txt").is_none(), "future-dated unchanged node must not survive a real delete");
+        // Future-dated concurrent edit vs valid tombstone: keep the edit.
+        let remote_future_edit = idx(vec![file_node("/a.txt", 2, 2, future_mtime)], json!({}));
+        let (merged, _) = mesclar_indices(Some(&base), &local_deleted, &remote_future_edit);
+        assert!(find_node(&merged, "/a.txt").is_some(), "concurrent edit must survive tombstone");
+        // Old expired tombstones are ignored and pruned.
+        let ancient = now - TOMB_TTL_MS - 5000;
+        let local_old_tomb = idx(vec![], json!({ "/a.txt": ancient }));
+        let (merged, _) = mesclar_indices(Some(&base), &local_old_tomb, &remote_same);
+        assert!(find_node(&merged, "/a.txt").is_some());
+        assert!(merged["meta"]["tombstones"].get("/a.txt").is_none());
+    }
+
+    #[test]
+    fn from_json_is_strict_and_rejects_bad_version_nodes_paths_and_parts() {
+        let mut ix = temp_store();
+        let good = json!({
+            "app": "xerife-teledisco", "version": 1, "rev": 3,
+            "nodes": [ { "path": "/", "type": "dir" }, { "path": "/a.txt", "type": "file", "size": 1, "parts": [{ "msgId": 5, "size": 1 }], "mtime": 1, "ctime": 1 } ],
+            "meta": {}
+        });
+        ix.from_json(&good).unwrap();
+        assert!(!ix.dirty());
+        let before = snapshot(&ix);
+        let bad_cases = vec![
+            json!({ "app": "xerife-teledisco", "version": 2, "nodes": [], "meta": {} }),
+            json!({ "version": 1, "nodes": "not-an-array", "meta": {} }),
+            json!({ "version": 1, "nodes": [ { "path": "/x.txt", "type": "file", "size": "bad" } ], "meta": {} }),
+            json!({ "version": 1, "nodes": [ { "path": "/../evil.txt", "type": "file", "size": 0, "empty": true } ], "meta": {} }),
+            json!({ "version": 1, "nodes": [ { "path": "/a//b.txt", "type": "file", "size": 0, "empty": true } ], "meta": {} }),
+            json!({ "version": 1, "nodes": [ { "path": "/a\\b.txt", "type": "file", "size": 0, "empty": true } ], "meta": {} }),
+            json!({ "version": 1, "nodes": [ { "path": "/A.txt", "type": "file", "size": 0, "empty": true }, { "path": "/a.txt", "type": "file", "size": 0, "empty": true } ], "meta": {} }),
+            json!({ "version": 1, "nodes": [ { "path": "/missing/child.txt", "type": "file", "size": 0, "empty": true } ], "meta": {} }),
+            json!({ "version": 1, "nodes": [ { "path": "/parent", "type": "file", "size": 0, "empty": true }, { "path": "/parent/child.txt", "type": "file", "size": 0, "empty": true } ], "meta": {} }),
+            json!({ "version": 1, "nodes": [ { "path": "/zero.txt", "type": "file", "size": 0, "parts": [{ "msgId": 0, "size": 0 }] } ], "meta": {} }),
+            json!({ "version": 1, "nodes": [ { "path": "/bad.txt", "type": "file", "size": 4, "parts": [{ "msgId": 1, "size": 4 }], "mtime": -1 } ], "meta": {} }),
+            json!({ "version": 1, "nodes": [ { "path": "/wrong.txt", "type": "symlink" } ], "meta": {} }),
+        ];
+        for (i, bad) in bad_cases.iter().enumerate() {
+            assert!(ix.from_json(bad).is_err(), "bad case {} should be rejected", i);
+            assert_eq!(snapshot(&ix), before, "failed strict load must not modify state (case {})", i);
+        }
+        // Malformed file on disk makes load() fail instead of silently dropping nodes.
+        fs::write(&ix.file, br#"{"version":1,"nodes":[{"path":"/x.txt","type":"file","size":"bad"}],"meta":{}}"#).unwrap();
+        let mut disk = IndexStore::new(ix.file.clone(), None);
+        assert!(!disk.load());
+        assert!(disk.get("/x.txt").is_none());
+        cleanup(&ix);
+    }
+
+    #[test]
+    fn insert_rejects_parent_file_and_unreachable_paths() {
+        let mut ix = temp_store();
+        ix.put_file("/p.txt", 0, vec![], 100).unwrap();
+        let before = snapshot(&ix);
+        let child = Node { path: "/p.txt/child.txt".into(), kind: "file".into(), empty: true, ..Default::default() };
+        assert!(ix.insert(child.clone()).is_err(), "insert under a file must fail");
+        let orphan = Node { path: "/no/child.txt".into(), kind: "file".into(), empty: true, ..Default::default() };
+        assert!(ix.insert(orphan).is_err(), "insert without parent folder must fail");
+        let unsafe_node = Node { path: "/bad:name.txt".into(), kind: "file".into(), empty: true, ..Default::default() };
+        assert!(ix.insert(unsafe_node).is_err(), "unsafe path must fail");
+        assert!(ix.put_file("/p.txt/child.txt", 0, vec![], 100).is_err());
+        assert_eq!(snapshot(&ix), before);
+        cleanup(&ix);
+    }
+
+    #[test]
+    fn changed_is_lazy_and_save_now_is_atomic_with_verified_backup() {
+        let mut ix = temp_store();
+        let file = ix.file.clone();
+        assert!(!file.exists());
+        ix.put_file("/a.txt", 0, vec![], 100).unwrap();
+        assert!(ix.dirty());
+        assert!(!file.exists(), "changed() must not write synchronously (F-45)");
+        ix.save_now().unwrap();
+        assert!(!ix.dirty());
+        assert!(file.exists());
+        let bak = file.with_extension("json.bak");
+        assert!(bak.exists(), "verified backup must exist");
+        let first: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(first["nodes"].as_array().unwrap().len(), 2);
+        // Second change: backup must hold the previous verified version.
+        ix.put_file("/b.txt", 0, vec![], 100).unwrap();
+        ix.save_now().unwrap();
+        let second: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(second["nodes"].as_array().unwrap().len(), 3);
+        let backup: Value = serde_json::from_slice(&fs::read(&bak).unwrap()).unwrap();
+        assert_eq!(backup["nodes"].as_array().unwrap().len(), 2);
+        let mut loaded = IndexStore::new(file, None);
+        assert!(loaded.load());
+        assert!(!loaded.dirty());
+        assert!(loaded.get("/a.txt").is_some() && loaded.get("/b.txt").is_some());
+        cleanup(&ix);
+    }
+
+    #[test]
+    fn save_now_error_leaves_current_file_intact_and_keeps_dirty() {
+        let mut ix = temp_store();
+        ix.put_file("/a.txt", 0, vec![], 100).unwrap();
+        ix.save_now().unwrap();
+        let old = fs::read(&ix.file).unwrap();
+        // Block the backup destination with a non-empty directory so save must fail before renaming.
+        let bak = ix.file.with_extension("json.bak");
+        fs::remove_file(&bak).unwrap();
+        fs::create_dir(&bak).unwrap();
+        fs::write(bak.join("blocker"), b"x").unwrap();
+        ix.put_file("/b.txt", 0, vec![], 100).unwrap();
+        assert!(ix.dirty());
+        let r = ix.save_now();
+        assert!(r.is_err());
+        assert_eq!(fs::read(&ix.file).unwrap(), old, "failed save must not touch the current index");
+        assert!(ix.dirty(), "failed save must keep the index dirty");
+        // no temporary files left behind
+        let leftovers: Vec<_> = fs::read_dir(ix.file.parent().unwrap()).unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty());
+        cleanup(&ix);
+    }
+
+    #[test]
+    fn save_now_prunes_expired_and_untrusted_future_tombstones() {
+        let mut ix = temp_store();
+        let now = now_ms();
+        ix.meta.insert("tombstones".into(), json!({
+            "/old.txt": now - TOMB_TTL_MS - 1000,
+            "/recent.txt": now - 1000,
+            "/future.txt": now + TOMB_TTL_MS
+        }));
+        ix.save_now().unwrap();
+        let saved: Value = serde_json::from_slice(&fs::read(&ix.file).unwrap()).unwrap();
+        let t = saved["meta"]["tombstones"].as_object().unwrap();
+        assert!(!t.contains_key("/old.txt"), "expired tombstone must be pruned");
+        assert!(t.contains_key("/recent.txt"), "recent tombstone must be kept");
+        assert!(!t.contains_key("/future.txt"), "future tombstone beyond tolerance is untrusted");
+        assert_eq!(ix.meta["tombstones"].as_object().unwrap().len(), 1);
         cleanup(&ix);
     }
 }
