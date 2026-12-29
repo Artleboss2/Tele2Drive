@@ -5,12 +5,14 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Tele2Drive</title>
+<link rel="icon" id="favIcone" type="image/png" href="theme-icon.png">
 <link rel="stylesheet" href="style.css">
+<link id="linkTema" rel="stylesheet" href="theme.css">
 </head>
 <body>
 <header class="topo">
   <div class="marca">
-    <img src="../assets/icon.png" alt="">
+    <img class="imgIcone" src="theme-icon.png" alt="">
     <div><b>Tele2Drive</b><small>Telegram as a drive</small></div>
   </div>
   <nav>
@@ -23,7 +25,8 @@
 </header>
 
 <main>
-  <!-- Shown only when GitHub has a release newer than this build (checked at most once an hour). -->
+  <!-- Shown only when the configured GitHub repo has a release newer than this build (checked at most once an hour).
+       Download fetches, verifies and installs the update in place, removes old versions and restarts the app. -->
   <div class="aviso atualizacao oculto" id="avisoAtualizacao">
     <span id="txtAtualizacao"></span>
     <button class="prim" id="btBaixarAtualizacao">Download</button>
@@ -88,7 +91,7 @@
   <section id="telaUnidade" class="tela oculto">
     <div class="aviso beta">⚠️ <b>Beta version.</b> Tele2Drive is still being tested: only use it with files you have a copy of somewhere else. Don't put your only personal or important files here for now.</div>
     <div class="disco" id="disco">
-      <div class="disco-icone"><img src="../assets/icon.png" alt=""></div>
+      <div class="disco-icone"><img class="imgIcone" src="theme-icon.png" alt=""></div>
       <div class="disco-info">
         <h1 id="discoTitulo">Tele2Drive</h1>
         <p id="discoSub" class="sub">Unmounted</p>
@@ -122,7 +125,7 @@
 
   <section id="telaSync" class="tela oculto">
     <h1>Sync</h1>
-    <p class="sub">Brings into the drive the files you already have on Telegram, organized into folders. Imported files may be copied into the drive and use extra space.</p>
+    <p class="sub">Brings into the drive the files you already have on Telegram, organized into folders. Imported files are referenced from their original message and use no extra Telegram space.</p>
     <div class="cartao">
       <h2>How it looks in the drive</h2>
       <p class="dica caminho">Tele2Drive\Telegram\<b>Chat name</b>\Photos · Videos · Music · Documents · Programs · Archives · Other</p>
@@ -172,13 +175,36 @@
   <section id="telaOpcoes" class="tela oculto">
     <h1>Options</h1>
     <div class="cartao">
+      <h2>Appearance</h2>
+      <p class="dica">Pick the accent color. Buttons, highlights and the app icon follow it. The preview updates right away; click Save to keep it.</p>
+      <div class="temas" id="temasCores" role="group" aria-label="Accent color">
+        <button type="button" class="tema-swatch sw-azul ativo" data-cor="#2aabee" title="Blue" aria-label="Blue" aria-pressed="true"></button>
+        <button type="button" class="tema-swatch sw-verde" data-cor="#22c55e" title="Green" aria-label="Green" aria-pressed="false"></button>
+        <button type="button" class="tema-swatch sw-roxo" data-cor="#8b5cf6" title="Purple" aria-label="Purple" aria-pressed="false"></button>
+        <button type="button" class="tema-swatch sw-laranja" data-cor="#f97316" title="Orange" aria-label="Orange" aria-pressed="false"></button>
+        <button type="button" class="tema-swatch sw-rosa" data-cor="#ec4899" title="Pink" aria-label="Pink" aria-pressed="false"></button>
+        <button type="button" class="tema-swatch sw-vermelho" data-cor="#ef4444" title="Red" aria-label="Red" aria-pressed="false"></button>
+        <button type="button" class="tema-swatch sw-verde-agua" data-cor="#14b8a6" title="Teal" aria-label="Teal" aria-pressed="false"></button>
+        <button type="button" class="tema-swatch sw-amarelo" data-cor="#eab308" title="Yellow" aria-label="Yellow" aria-pressed="false"></button>
+      </div>
+      <div class="linha">
+        <label>Custom color<input type="color" id="optTemaCor" value="#2aabee"></label>
+      </div>
+    </div>
+    <div class="cartao">
+      <h2>Updates</h2>
+      <label>Update source (GitHub repository)<input id="optUpdateRepo" type="url" spellcheck="false" placeholder="https://github.com/owner/repo" autocomplete="off"></label>
+      <p class="dica">Tele2Drive checks this repository's GitHub releases for updates and downloads them from there. Paste a link like https://github.com/owner/repo. The latest release must include Tele2Drive-Public-Portable.exe with a SHA-256 digest. The default is the official Tele2Drive repository.</p>
+      <div class="acoes"><button class="sec" id="btChecarAtualizacao">Check for updates</button></div>
+    </div>
+    <div class="cartao">
       <label class="chave"><input type="checkbox" id="optAutoMount"> Mount the drive automatically on startup</label>
       <label class="chave"><input type="checkbox" id="optAutoStart"> Start with Windows</label>
       <label>Drive name (shown in File Explorer)<input id="optDriveName" type="text" maxlength="32" placeholder="Tele2Drive"></label>
       <p class="dica">Saving a new name remounts the drive. It does not rename the Telegram channel. Needs WinFsp.</p>
       <h2>How copies go to Telegram</h2>
       <label class="chave opcao"><input type="radio" name="modoEnvio" value="direto"><span><b>Direct upload (recommended)</b><br><small>The file goes straight to Telegram while you copy. Nothing is stored on drive C:. The Windows copy window moves at the real upload pace, so it can take longer.</small></span></label>
-      <label class="chave opcao"><input type="radio" name="modoEnvio" value="cache"><span><b>With disk cache</b><br><small>The copy finishes fast and the upload continues in the background. It also lets you edit files right on the drive (Word, Excel). It uses space in the cache folder.</small></span></label>
+      <label class="chave opcao"><input type="radio" name="modoEnvio" value="cache"><span><b>With disk cache</b><br><small>The copy finishes fast and the upload continues in the background. It also lets you edit files right on the drive (Word, Excel). It uses space in the cache folder. Files waiting there are stored unencrypted on this PC, so keep the cache folder protected and clear it when you sign out.</small></span></label>
       <label id="lblCache" class="oculto">Maximum upload cache size (GB)<input id="optCache" type="number" min="1" max="500"></label>
       <h2>Humanized sending</h2>
       <label class="chave"><input type="checkbox" id="optHumanizar" checked> Send like a normal Telegram client (recommended)</label>
@@ -250,7 +276,7 @@
       <p class="dica" id="cifraStatus"></p>
       <div id="cifraNova" class="oculto">
         <div class="linha">
-          <label>Create a password (at least 6 characters)<input type="password" id="cifraSenha1" autocomplete="new-password"></label>
+          <label>Create a password (at least 8 characters)<input type="password" id="cifraSenha1" autocomplete="new-password"></label>
           <label>Repeat the password<input type="password" id="cifraSenha2" autocomplete="new-password"></label>
         </div>
         <div class="acoes"><button class="prim" id="btCifraLigar">Turn on encryption</button></div>
@@ -295,7 +321,6 @@
       <div class="acoes">
         <button class="sec" id="btBackup">Save index to Telegram now</button>
         <button class="sec" id="btDados">Open data folder</button>
-        <button class="sec" id="btChecarAtualizacao">Check for updates</button>
         <button class="perigo" id="btSair">Sign out</button>
       </div>
     </div>
@@ -311,7 +336,7 @@
 
 <footer class="rodape">
   <span>Modified by <b>dimzfrantic</b> · Based on Xerife TeleDisco</span>
-  <span id="versaoApp">v0.15.1</span>
+  <span id="versaoApp">v0.16.0</span>
 </footer>
 <script type="module" src="app.js"></script>
 </body>
