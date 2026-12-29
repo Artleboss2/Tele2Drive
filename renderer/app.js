@@ -6,6 +6,7 @@ let telaAtual = 'unidade';
 let aba = 'qr';
 let qrPedido = false;
 let editandoChave = false;   // public build: user asked to change the key from the login screen
+let temaSalvoAplicado = null; // last accent color confirmed by the engine (state)
 
 const fmt = (b) => {
   if (!b) return '0 B';
@@ -50,6 +51,7 @@ const IPC_TIMEOUTS = {
   escolherPastaCache: 900000,
   sair: 600000,
   backup: 600000,
+  instalarAtualizacao: 1800000,
   montar: 180000,
   desmontar: 300000,
   salvarOpcoes: 180000,
@@ -96,8 +98,42 @@ function mostrar(id) {
   for (const s of document.querySelectorAll('.tela')) s.classList.toggle('oculto', s.id !== id);
 }
 
+// ---------- accent color theme (live preview + icon) ----------
+const normalizarHex = (v) => {
+  let s = String(v || '').trim().toLowerCase();
+  if (/^#[0-9a-f]{3}$/.test(s)) s = '#' + s[1] + s[1] + s[2] + s[2] + s[3] + s[3];
+  return /^#[0-9a-f]{6}$/.test(s) ? s : null;
+};
+function marcarSwatch(cor) {
+  document.querySelectorAll('.tema-swatch').forEach((b) => {
+    const on = b.dataset.cor === cor;
+    b.classList.toggle('ativo', on);
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+}
+function aplicarTema(cor, preview = false) {
+  const c = normalizarHex(cor) || '#2aabee';
+  const q = preview ? '?cor=' + encodeURIComponent(c) : '';
+  const link = $('linkTema');
+  if (link) link.href = 'theme.css' + q;
+  document.querySelectorAll('.imgIcone').forEach((img) => { img.src = 'theme-icon.png' + q; });
+  const fav = $('favIcone');
+  if (fav) fav.href = 'theme-icon.png' + q;
+  const inp = $('optTemaCor');
+  if (inp && document.activeElement !== inp) inp.value = c;
+  marcarSwatch(c);
+}
+
 function render(s) {
   estado = s;
+  if (s.configRecovery && !render.configAvisada) {
+    render.configAvisada = true;
+    toast('Some settings could not be read and were restored from a backup copy. Check Options.', true);
+  }
+  if (s.accentColor) {
+    const c = normalizarHex(s.accentColor);
+    if (c && c !== temaSalvoAplicado) { temaSalvoAplicado = c; aplicarTema(c, false); }
+  }
   const logado = s.status === 'conectado' || s.status === 'montado';
   if (s.versao) $('versaoApp').textContent = 'v' + s.versao;
   // The header carries navigation only after sign-in. Before that the window has a single job —
@@ -205,6 +241,7 @@ function render(s) {
 
 // ---------- events ----------
 document.querySelectorAll('.nav').forEach((b) => b.addEventListener('click', async () => {
+  if (telaAtual === 'opcoes' && b.dataset.tela !== 'opcoes') aplicarTema(temaSalvoAplicado || '#2aabee', false);
   document.querySelectorAll('.nav').forEach((x) => x.classList.toggle('ativo', x === b));
   telaAtual = b.dataset.tela;
   if (telaAtual === 'opcoes') carregarOpcoes();
@@ -283,6 +320,10 @@ async function carregarOpcoes() {
   $('optHumanizarRitmo').value = hum.level || 'balanced';
   atualizaHumanizar();
   $('optMiniaturas').checked = o.miniaturas;
+  const corOpcao = normalizarHex(o.accentColor) || '#2aabee';
+  $('optTemaCor').value = corOpcao;
+  aplicarTema(corOpcao, false);
+  $('optUpdateRepo').value = o.updateRepo || '';
   document.querySelectorAll('input[name=modoEnvio]').forEach((r) => { r.checked = r.value === o.modoEnvio; });
   const sel = $('optPrevias');
   if (![...sel.options].some((x) => Number(x.value) === o.cachePreviasMB)) sel.add(new Option(`${o.cachePreviasMB} MB`, String(o.cachePreviasMB)));
@@ -291,18 +332,31 @@ async function carregarOpcoes() {
   $('infoPastaCache').textContent = o.pastaCache;
   atualizaModo();
 }
+document.querySelectorAll('.tema-swatch').forEach((b) => b.addEventListener('click', () => {
+  const c = normalizarHex(b.dataset.cor);
+  if (!c) return;
+  $('optTemaCor').value = c;
+  aplicarTema(c, true);
+}));
+$('optTemaCor').addEventListener('input', () => {
+  const c = normalizarHex($('optTemaCor').value);
+  if (c) aplicarTema(c, true);
+});
 $('btPastaCache').onclick = async () => {
   const p = await chamar($('btPastaCache'), 'escolherPastaCache');
   if (p) { pastaCacheEscolhida = p; $('infoPastaCache').textContent = p + '  (click Save)'; }
 };
 $('btPastaPadrao').onclick = () => { pastaCacheEscolhida = ''; $('infoPastaCache').textContent = 'Default folder (click Save)'; };
 $('btSalvarOpc').onclick = async () => {
-  const o = { driveName: $('optDriveName').value, humanizar: { enabled: $('optHumanizar').checked, level: $('optHumanizarRitmo').value }, autoMount: $('optAutoMount').checked, autoStart: $('optAutoStart').checked, cacheSizeGB: Number($('optCache').value), miniaturas: $('optMiniaturas').checked, modoEnvio: modoEscolhido(), cachePreviasMB: Number($('optPrevias').value) };
+  const corPersistida = temaSalvoAplicado || normalizarHex($('optTemaCor').value) || '#2aabee';
+  const o = { driveName: $('optDriveName').value, humanizar: { enabled: $('optHumanizar').checked, level: $('optHumanizarRitmo').value }, autoMount: $('optAutoMount').checked, autoStart: $('optAutoStart').checked, cacheSizeGB: Number($('optCache').value), miniaturas: $('optMiniaturas').checked, modoEnvio: modoEscolhido(), cachePreviasMB: Number($('optPrevias').value), accentColor: normalizarHex($('optTemaCor').value) || '#2aabee', updateRepo: $('optUpdateRepo').value.trim() };
   if (pastaCacheEscolhida !== undefined) o.pastaCache = pastaCacheEscolhida;
   const r = await chamar($('btSalvarOpc'), 'salvarOpcoes', o);
-  if (!r) return;
+  if (!r) { aplicarTema(corPersistida, false); return; }
   pastaCacheEscolhida = undefined;
   toast(r.remontar === 'feito' ? 'Options saved. The drive was remounted with the new settings.' : r.remontar === 'depois' ? 'Options saved. The new settings apply when the uploads finish and the drive is mounted again.' : 'Options saved.');
+  const est = await chamar(null, 'estado');
+  if (est) { temaSalvoAplicado = null; render(est); }
   carregarOpcoes();
 };
 
@@ -498,7 +552,7 @@ function renderCifra(c) {
 }
 const limpaSenhas = () => ['cifraSenha1', 'cifraSenha2', 'cifraSenhaDesbloq', 'cifraAtual', 'cifraNova1', 'cifraNova2'].forEach((id) => { $(id).value = ''; });
 $('btCifraLigar').onclick = async () => {
-  if ($('cifraSenha1').value.length < 6) return toast('The password must be at least 6 characters.', true);
+  if ($('cifraSenha1').value.length < 8) return toast('The password must be at least 8 characters.', true);
   if ($('cifraSenha1').value !== $('cifraSenha2').value) return toast('The two passwords are not the same.', true);
   if (!confirm('Write this password down somewhere safe. If you forget it, nobody can open the encrypted files. Turn on encryption?')) return;
   if (await chamar($('btCifraLigar'), 'cifraLigar', $('cifraSenha1').value)) { limpaSenhas(); toast('Encryption on.'); }
@@ -511,6 +565,7 @@ $('optCifrar').onchange = async () => {
   if (r) toast($('optCifrar').checked ? 'The next files will be encrypted.' : 'Encryption off for the next uploads.');
 };
 $('btCifraTrocar').onclick = async () => {
+  if ($('cifraNova1').value.length < 8) return toast('The new password must be at least 8 characters.', true);
   if ($('cifraNova1').value !== $('cifraNova2').value) return toast('The two new passwords are not the same.', true);
   if (await chamar($('btCifraTrocar'), 'cifraTrocar', $('cifraAtual').value, $('cifraNova1').value)) { limpaSenhas(); toast('Password changed.'); }
 };
@@ -638,8 +693,8 @@ api.aoMudarEstado(render);
 chamar(null, 'estado').then((s) => s && render(s));
 
 // --- newer version banner --------------------------------------------------------------------
-// The main process asks GitHub at most once an hour and answers with { disponivel, versao, url }.
-// Nothing is downloaded automatically: the user gets a link to the release page.
+// The main process asks the configured GitHub repo at most once an hour and answers with
+// { disponivel, versao, url }. Download fetches, verifies and installs the update in place.
 function mostrarAtualizacao(r) {
   const caixa = $('avisoAtualizacao');
   if (!caixa || !r || !r.disponivel) return;
@@ -654,7 +709,23 @@ async function checarAtualizacao(forcar = false, botao = null) {
   if (forcar && !r.disponivel) toast(`You are on the latest version (v${r.atual}).`);
 }
 $('btChecarAtualizacao').onclick = () => checarAtualizacao(true, $('btChecarAtualizacao'));
-$('btBaixarAtualizacao').onclick = () => chamar($('btBaixarAtualizacao'), 'abrirAtualizacao');
+$('btBaixarAtualizacao').onclick = async () => {
+  const bt = $('btBaixarAtualizacao');
+  if (bt.disabled) return;
+  const rotulo = bt.textContent;
+  bt.disabled = true;
+  bt.textContent = 'Downloading…';
+  try {
+    if (!api || typeof api.instalarAtualizacao !== 'function') {
+      // Electron edition: no in-place installer bridge, open the release page instead.
+      const r = await chamar(null, 'abrirAtualizacao');
+      if (r) toast('Opening the release page in your browser...');
+      return;
+    }
+    const r = await chamar(null, 'instalarAtualizacao');
+    if (r) toast('Update downloaded and installed. Tele2Drive will restart.');
+  } finally { bt.disabled = false; bt.textContent = rotulo; }
+};
 $('btIgnorarAtualizacao').onclick = async () => {
   const caixa = $('avisoAtualizacao');
   const versao = caixa.dataset.versao;
