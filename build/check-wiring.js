@@ -49,10 +49,11 @@ const checks = {
   'activity uses progress element': js.includes('<progress class="barra-prog"') && css.includes('.barra-prog'),
   'sync progress uses engine fields': !/p\.vistos|p\.novos/.test(js) && /p\.feito/.test(js) && /p\.total/.test(js),
   'IPC calls have timeout and catch': /IPC_TIMEOUTS/.test(js) && /chamarApi\(/.test(js) && /setTimeout\(/.test(js) && /catch \(e\)/.test(js),
-  'version badges current': /id="versaoApp">v0\.15\.1</.test(html) && /version-0\.15\.1/.test(readme),
+  'version badges current': /id="versaoApp">v0\.16\.0</.test(html) && /version-0\.16\.0/.test(readme),
+  'theme and update source UI wired': ['temasCores', 'optTemaCor', 'optUpdateRepo', 'linkTema', 'favIcone'].every((id) => htmlIds.has(id)) && /instalarAtualizacao/.test(js),
   'docs match close and update behavior': /Closing the window/.test(readme) && /unmounts the drive/.test(readme) && /once an hour/.test(readme) && !/System tray:\*\*/.test(readme),
   'no tray promise in autostart label': !/minimized to the tray/.test(html),
-  'import extra space documented': /use extra space/.test(readme) && /use extra space/.test(html),
+  'import extra space documented': /use no extra Telegram space/.test(readme) && /use no extra Telegram space/.test(html),
 };
 let bad = 0;
 for (const [k, v] of Object.entries(checks)) { console.log((v ? 'ok   ' : 'FAIL ') + k); if (!v) bad++; }
