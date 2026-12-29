@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.15.1%20beta-2AABEE?style=for-the-badge" alt="Version 0.15.1 beta">
+  <img src="https://img.shields.io/badge/version-0.16.0%20beta-2AABEE?style=for-the-badge" alt="Version 0.16.0 beta">
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-2B2B2B?style=for-the-badge&logo=windows" alt="Windows 10 and 11">
   <img src="https://img.shields.io/badge/UI-English-3DFF9A?style=for-the-badge" alt="English UI">
 </p>
@@ -44,7 +44,7 @@ space with no file-size limit**.
 | File | What it is |
 |---|---|
 | [**Tele2Drive-Rust-Public.zip**](../../releases/latest/download/Tele2Drive-Rust-Public.zip) | Rust edition, public build (recommended): `Tele2Drive-Public-Portable.exe` with `vendor\` (rclone, WinFsp). Extract the folder and run the .exe |
-| [**Tele2Drive-Public-Portable.exe**](../../releases/latest/download/Tele2Drive-Public-Portable.exe) | Rust edition exe alone (9.2 MB, no Electron). Put `vendor\rclone.exe` and `vendor\winfsp.msi` next to it or in `Tele2Drive-dados\vendor\`. Keeps data in the `Tele2Drive-dados` folder next to the .exe |
+| [**Tele2Drive-Public-Portable.exe**](../../releases/latest/download/Tele2Drive-Public-Portable.exe) | Rust edition exe alone (no Electron). Put `vendor\rclone.exe` and `vendor\winfsp.msi` next to it or in `Tele2Drive-dados\vendor\`. Keeps data in the `Tele2Drive-dados` folder next to the .exe |
 
 Both builds ship **without a Telegram app key**: on first run you paste your own `api_id`/`api_hash`
 from [my.telegram.org](https://my.telegram.org) (*API development tools*) — see
@@ -63,11 +63,15 @@ your PC", click **More info › Run anyway** (the program has no paid code-signi
   temporary copy and no disk cache. It can be slower, but it uses no local space. If you prefer
   the fast copy (and direct editing of files), turn on **Options › Cache on disk** and pick the
   cache size and folder, including on another disk.
-- **Optional encryption:** enable it in Options and every file is encrypted on your PC (AES-256)
-  before it goes to Telegram. Only a scrambled file with a random name remains there — nobody can
-  open it, not even Telegram itself. It only opens through Tele2Drive, with your account and your
-  password. Off by default.
+- **Optional encryption:** enable it in Options and every file is encrypted on your PC
+  (AES-256-GCM, authenticated) before it goes to Telegram. Only a scrambled file with a random
+  name remains there — nobody can open it, not even Telegram itself. It only opens through
+  Tele2Drive, with your account and your password. Files encrypted by older versions (AES-256-CTR)
+  still open normally. Off by default.
 - **Custom drive name:** choose what File Explorer calls the drive, under **Options**.
+- **Theme customization (Rust edition):** pick a preset accent color or a custom color under **Options › Appearance**.
+  Buttons, highlights and the app icon (window, taskbar and title bar) change to match it, with a
+  live preview before you save.
 - **Humanized sending (on by default):** upload parts and file messages get small random pauses
   and respect Telegram's flood waits. Large copies take a bit longer, but the account and app key
   stay safe. Choose the pace in **Options** (Cautious, Balanced or Fast).
@@ -86,7 +90,9 @@ your PC", click **More info › Run anyway** (the program has no paid code-signi
 - **Move, rename and copy without re-uploading anything:** only the index changes.
 - **Import what is already in Telegram:** pull files from Saved Messages, groups and channels,
   organised into Photos, Videos, Music, Documents, Programs, Archives and Other. Imported files
-  may be copied into the drive and use extra space.
+  are referenced from their original message and use no extra Telegram space (the full history is
+  scanned and failed messages are retried). They stay in the drive only while the original message
+  remains in its chat.
 - **Folders = private channels:** each folder created on the drive becomes a private channel, and
   each private channel created on your phone becomes a folder. Works both ways, renaming included.
 - **Several computers:** sign in with the same account on another PC and the drive looks the same;
@@ -95,8 +101,14 @@ your PC", click **More info › Run anyway** (the program has no paid code-signi
   background pre-loading of thumbnails for photos, videos, PDFs, documents and program icons.
 - **Closing the window:** closing the app unmounts the drive and stops background uploads and
   sync. Start it again to mount the drive.
-- **Update notice:** once an hour the app asks GitHub whether a newer release exists and shows a
-  banner with a link to it. Nothing is downloaded or installed automatically.
+- **Configurable update source and one-click update (Rust edition):** in **Options** you can enter any GitHub
+  repository link (for example `https://github.com/owner/repo`) to use its releases instead of the
+  default `Artleboss2/Tele2Drive`. The app checks that repository once an hour (or on demand) and
+  shows a banner when a newer version exists. **Download** fetches the release exe, verifies its
+  SHA-256 digest from the GitHub API, replaces the running app in place, restarts it, and deletes
+  the old version files so only one version stays installed. The repository's latest release must
+  include the `Tele2Drive-Public-Portable.exe` asset with a SHA-256 digest (GitHub adds the digest
+  to uploaded assets automatically).
 - **Log file** (`registro.log` inside the data folder) for troubleshooting.
 
 ## How it works
@@ -118,12 +130,17 @@ Windows Explorer ──► T: (WinFsp + rclone; direct upload, no disk cache)
   with small random pauses (fewer chunks in parallel, a cooldown between files), and a split part
   stays under Telegram's 2 GB / 4,000-part limit. A file only enters the index after Telegram
   confirms it.
-- **Encryption (optional):** AES-256-CTR per file with a random master key. The index only holds
-  that key "wrapped" by your password (scrypt + AES-256-GCM); on the PC it is protected by Windows
-  (DPAPI). CTR mode allows opening any slice (video, thumbnail) without downloading the whole file.
+- **Encryption (optional):** AES-256-GCM per file in authenticated 1 MiB chunks with a random
+  master key. The index only holds that key "wrapped" by your password (scrypt + AES-256-GCM); on
+  the PC it is protected by Windows (DPAPI). Any slice (video, thumbnail) opens without downloading
+  the whole file. Files from older versions using AES-256-CTR remain readable. When encryption is
+  on, index snapshots in Telegram are encrypted and authenticated too, and failed verification
+  never falls back to plaintext.
 - The **index** lives in `dados\indice.json` and also in the channel (a pinned message). On a new
   PC the app finds the channel and restores the index; with two PCs the indexes are merged
-  three-way.
+  three-way. Only verified snapshots are restored, older ones are pruned after confirmed uploads,
+  and overwritten file parts are deleted only after the new backup is confirmed and a grace period
+  ends (or retried later if you are offline).
 - Reads happen on demand: opening a video does not download the whole file. For icons and
   thumbnails only the start of the file is read (and the icon section of `.exe` files).
 - The local server only accepts connections from `127.0.0.1` with a token regenerated on every
@@ -236,7 +253,7 @@ Build notes, the differences against upstream and the known limitations are in
 ### Rust edition (light build, no Electron)
 
 The app also ships as a native Rust program (`rust/`) that keeps the **same UI**
-(`renderer/index.html`, `style.css`, `app.js` are embedded unchanged and talk to the Rust core
+(`renderer/index.html`, `style.css`, `app.js` are shared by both editions and talk to the Rust core
 through a small `window.api` bridge). It uses one native WebView2 window instead of Electron, so
 it needs much less memory and disk space.
 
@@ -258,9 +275,10 @@ the exe, like the portable Electron build. Set `T2D_DATA_DIR` to use another dat
 
 It can reuse the `Tele2Drive-dados` folder of the Electron version: settings, the Telegram app key
 and the encryption key are read (Windows DPAPI / Electron `safeStorage` format). The login session
-has its own DPAPI-encrypted format, so sign in again once (QR code or phone code). Conversation sync,
-folders-as-channels and the icon pre-loader are reduced in this version; the drive, encryption,
-humanized sending, index backup, mount and updates are ported.
+has its own DPAPI-encrypted format, so sign in again once (QR code or phone code). Conversation sync
+imports media by reference (no copy or re-upload) and scans full chat history; folder=channel
+management and the icon pre-loader are reduced in this version. The drive, encryption, humanized
+sending, index backup, mount and updates are ported.
 
 The Rust edition also has an optional **account pool** (**Options → Multiple accounts**). You can
 connect up to 20 Telegram accounts in total (the main account counts as one). Every extra account
@@ -291,7 +309,7 @@ every start.
 
 | Folder / file | What it is |
 |---|---|
-| `main.js`, `preload.js` | Electron main process, tray and the safe bridge to the UI |
+| `main.js`, `preload.js` | Electron main process and the safe bridge to the UI |
 | `rust/` | native Rust edition: window + `window.api` bridge (`src/main.rs`), Telegram, WebDAV server, mounter, index, encryption, pacing |
 | `renderer/` | interface (HTML, CSS, JS) — shared unchanged by both editions |
 | `src/engine.js` | ties everything together: login, index, server, mount, sync |
@@ -318,6 +336,16 @@ drive's files itself, and a synchronous call freezes everything. Use `fs.promise
   session files are converted on first load. Lost the PC? End the session on your phone under
   Settings › Devices.
 - **Optional file encryption** with your own password: not even Telegram can open the contents.
+  New uploads use authenticated AES-256-GCM; index snapshots in Telegram are encrypted when
+  encryption is on; deleted file parts are removed from the channel only after a verified backup.
+- **Local data and caches:** saved logins are encrypted with Windows DPAPI; decrypted previews
+  are encrypted at rest and cleared on sign out or when you turn previews off; temporary upload
+  files are removed on sign out, on shutdown and on the next start. With **Cache on disk** (or
+  rclone's VFS cache) files waiting to upload or opened for editing are stored unencrypted in the
+  cache folder on this PC — keep that folder protected and clear it when you sign out.
+- **Config safety:** `config.json` is saved atomically with a backup copy. A damaged config is
+  preserved as `config.json.corrupt-*` and restored from the backup instead of silently resetting;
+  if saving fails the app tells you instead of pretending it worked.
 - **The program never asks for your account password**, only the Telegram code or the two-step
   password if you have one.
 - **No telemetry**, no third-party server in the middle: your PC talks straight to Telegram.
